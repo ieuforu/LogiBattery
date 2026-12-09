@@ -1,29 +1,90 @@
 import AppKit
 import Foundation
 
-/// Lightweight, non-activating native macOS frosted-glass floating banner
-/// positioned in the top-right Notification Center slot. Used automatically when
-/// `UNUserNotificationCenter` is unavailable/unauthorized (e.g., local ad-hoc signed builds).
+struct BannerPayload: Codable {
+    let title: String
+    let body: String
+    let percentage: Int
+    let isLow: Bool
+    let symbolName: String
+}
+
+/// Launches an isolated, ephemeral child instance of `LogiBattery --banner <base64>`
+/// to present the native frosted-glass top-right banner and sound chime.
+/// Once the 5s banner fades out, the child process exits and macOS reclaims 100% of
+/// Metal GPU and CoreAudio memory—keeping the resident menu bar process locked at ~12–13 MB.
 final class BatteryBannerController {
     static let shared = BatteryBannerController()
 
     private var panel: NSPanel?
     private var dismissWorkItem: DispatchWorkItem?
+    private var activeChildProcess: Process?
 
     private init() {}
 
-    func show(title: String, body: String, percentage: Int, isLow: Bool) {
+    func showInIsolatedProcess(title: String, body: String, percentage: Int, isLow: Bool, symbolName: String) {
+        let payload = BannerPayload(
+            title: title,
+            body: body,
+            percentage: percentage,
+            isLow: isLow,
+            symbolName: symbolName
+        )
+        guard let json = try? JSONEncoder().encode(payload),
+              let execPath = Bundle.main.executablePath else {
+            return
+        }
+        let encoded = json.base64EncodedString()
+
         DispatchQueue.main.async { [weak self] in
-            self?.presentBanner(title: title, body: body, percentage: percentage, isLow: isLow)
+            // Terminate any previous banner still fading
+            if let existing = self?.activeChildProcess, existing.isRunning {
+                existing.terminate()
+            }
+            let proc = Process()
+            proc.executableURL = URL(fileURLWithPath: execPath)
+            proc.arguments = ["--banner", encoded]
+            proc.standardOutput = FileHandle.nullDevice
+            proc.standardError = FileHandle.nullDevice
+            proc.terminationHandler = { [weak self] finished in
+                DispatchQueue.main.async {
+                    if self?.activeChildProcess === finished {
+                        self?.activeChildProcess = nil
+                    }
+                }
+            }
+            do {
+                try proc.run()
+                self?.activeChildProcess = proc
+            } catch {
+                // Fallback in-process only if spawning unexpectedly fails
+                self?.presentBanner(payload: payload, terminateOnDismiss: false)
+            }
         }
     }
 
-    private func presentBanner(title: String, body: String, percentage: Int, isLow: Bool) {
+    /// Entry point when the executable is launched with `--banner <base64>`.
+    static func runStandaloneBannerMode(base64Payload: String) {
+        guard let data = Data(base64Encoded: base64Payload),
+              let payload = try? JSONDecoder().decode(BannerPayload.self, from: data) else {
+            exit(0)
+        }
+        let app = NSApplication.shared
+        app.setActivationPolicy(.accessory)
+        let delegate = StandaloneBannerDelegate(payload: payload)
+        app.delegate = delegate
+        app.run()
+    }
+
+    fileprivate func presentBanner(payload: BannerPayload, terminateOnDismiss: Bool) {
         dismissWorkItem?.cancel()
         panel?.orderOut(nil)
         panel = nil
 
-        guard let screen = NSScreen.main ?? NSScreen.screens.first else { return }
+        guard let screen = NSScreen.main ?? NSScreen.screens.first else {
+            if terminateOnDismiss { NSApp.terminate(nil) }
+            return
+        }
 
         let bannerWidth: CGFloat = 336
         let bannerHeight: CGFloat = 74
@@ -61,22 +122,17 @@ final class BatteryBannerController {
 
         let contentView = BannerContentView(
             frame: NSRect(x: 0, y: 0, width: bannerWidth, height: bannerHeight),
-            title: title,
-            body: body,
-            percentage: percentage,
-            isLow: isLow,
+            payload: payload,
             onDismiss: { [weak self] in
-                self?.dismiss()
+                self?.dismiss(terminateAfter: terminateOnDismiss)
             }
         )
         p.contentView = contentView
         p.orderFrontRegardless()
         self.panel = p
 
-        // Gentle macOS notification chime
         NSSound(named: NSSound.Name("Glass"))?.play()
 
-        // Smooth slide-in + fade-in
         NSAnimationContext.runAnimationGroup { ctx in
             ctx.duration = 0.28
             ctx.timingFunction = CAMediaTimingFunction(name: .easeOut)
@@ -85,16 +141,19 @@ final class BatteryBannerController {
         }
 
         let work = DispatchWorkItem { [weak self] in
-            self?.dismiss()
+            self?.dismiss(terminateAfter: terminateOnDismiss)
         }
         dismissWorkItem = work
         DispatchQueue.main.asyncAfter(deadline: .now() + 5.0, execute: work)
     }
 
-    func dismiss() {
+    private func dismiss(terminateAfter: Bool) {
         dismissWorkItem?.cancel()
         dismissWorkItem = nil
-        guard let p = panel else { return }
+        guard let p = panel else {
+            if terminateAfter { NSApp.terminate(nil) }
+            return
+        }
         let targetFrame = NSRect(
             x: p.frame.origin.x + 28,
             y: p.frame.origin.y,
@@ -111,14 +170,29 @@ final class BatteryBannerController {
             if self?.panel === p {
                 self?.panel = nil
             }
+            if terminateAfter {
+                NSApp.terminate(nil)
+            }
         })
+    }
+}
+
+private final class StandaloneBannerDelegate: NSObject, NSApplicationDelegate {
+    private let payload: BannerPayload
+
+    init(payload: BannerPayload) {
+        self.payload = payload
+    }
+
+    func applicationDidFinishLaunching(_ notification: Notification) {
+        BatteryBannerController.shared.presentBanner(payload: payload, terminateOnDismiss: true)
     }
 }
 
 private final class BannerContentView: NSView {
     private let onDismiss: () -> Void
 
-    init(frame: NSRect, title: String, body: String, percentage: Int, isLow: Bool, onDismiss: @escaping () -> Void) {
+    init(frame: NSRect, payload: BannerPayload, onDismiss: @escaping () -> Void) {
         self.onDismiss = onDismiss
         super.init(frame: frame)
         wantsLayer = true
@@ -135,24 +209,22 @@ private final class BannerContentView: NSView {
         effect.layer?.borderColor = NSColor.separatorColor.withAlphaComponent(0.35).cgColor
         addSubview(effect)
 
-        // Left circular battery ring icon
         let ringView = MiniBatteryRingView(
             frame: NSRect(x: 15, y: (frame.height - 44) / 2, width: 44, height: 44),
-            percentage: percentage,
-            isLow: isLow
+            percentage: payload.percentage,
+            isLow: payload.isLow,
+            symbolName: payload.symbolName
         )
         effect.addSubview(ringView)
 
-        // Title label
-        let titleLabel = NSTextField(labelWithString: title)
+        let titleLabel = NSTextField(labelWithString: payload.title)
         titleLabel.font = NSFont.systemFont(ofSize: 13.5, weight: .semibold)
         titleLabel.textColor = .labelColor
         titleLabel.lineBreakMode = .byTruncatingTail
         titleLabel.frame = NSRect(x: 70, y: frame.height - 32, width: frame.width - 84, height: 18)
         effect.addSubview(titleLabel)
 
-        // Body label
-        let bodyLabel = NSTextField(labelWithString: body)
+        let bodyLabel = NSTextField(labelWithString: payload.body)
         bodyLabel.font = NSFont.systemFont(ofSize: 12, weight: .regular)
         bodyLabel.textColor = .secondaryLabelColor
         bodyLabel.lineBreakMode = .byWordWrapping
@@ -173,10 +245,12 @@ private final class BannerContentView: NSView {
 private final class MiniBatteryRingView: NSView {
     private let percentage: Int
     private let isLow: Bool
+    private let symbolName: String
 
-    init(frame: NSRect, percentage: Int, isLow: Bool) {
+    init(frame: NSRect, percentage: Int, isLow: Bool, symbolName: String) {
         self.percentage = max(0, min(100, percentage))
         self.isLow = isLow
+        self.symbolName = symbolName
         super.init(frame: frame)
     }
 
@@ -190,14 +264,12 @@ private final class MiniBatteryRingView: NSView {
         let center = CGPoint(x: bounds.midX, y: bounds.midY)
         let radius = (min(bounds.width, bounds.height) - lineWidth) / 2
 
-        // Background track
         ctx.setLineWidth(lineWidth)
         ctx.setLineCap(.round)
         ctx.setStrokeColor(NSColor.labelColor.withAlphaComponent(0.16).cgColor)
         ctx.addArc(center: center, radius: radius, startAngle: 0, endAngle: .pi * 2, clockwise: false)
         ctx.strokePath()
 
-        // Progress arc
         let ringColor: NSColor
         if isLow || percentage <= 10 {
             ringColor = percentage <= 10 ? .systemRed : .systemOrange
@@ -212,10 +284,9 @@ private final class MiniBatteryRingView: NSView {
         ctx.addArc(center: center, radius: radius, startAngle: startAngle, endAngle: endAngle, clockwise: true)
         ctx.strokePath()
 
-        // Mouse SF Symbol centered inside ring
         let cfg = NSImage.SymbolConfiguration(pointSize: 16, weight: .medium)
             .applying(.init(paletteColors: [.labelColor]))
-        if let img = NSImage(systemSymbolName: "computermouse.fill", accessibilityDescription: nil)?
+        if let img = NSImage(systemSymbolName: symbolName, accessibilityDescription: nil)?
             .withSymbolConfiguration(cfg) {
             let sz = img.size
             let drawRect = NSRect(

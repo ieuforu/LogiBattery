@@ -5,13 +5,13 @@ import WidgetKit
 // MARK: - Interactive Refresh Intent (tap widget to refresh immediately)
 
 struct RefreshBatteryIntent: AppIntent {
-    static var title: LocalizedStringResource = "刷新鼠标电量"
-    static var description = IntentDescription("立即读取罗技鼠标最新电池电量。")
+    static var title: LocalizedStringResource = "刷新罗技设备电量"
+    static var description = IntentDescription("立即读取罗技无线鼠标/键盘最新电池电量。")
 
     func perform() async throws -> some IntentResult {
         SharedBatteryStore.postDarwinRefreshRequest()
-        // Give the background helper ~300ms to finish the ~58ms HID++ query and write state.json
-        try? await Task.sleep(nanoseconds: 300_000_000)
+        // Wait briefly for the ~8ms cached HID++ read and atomic state.json write
+        try? await Task.sleep(nanoseconds: 200_000_000)
         return .result()
     }
 }
@@ -41,7 +41,6 @@ struct MouseBatteryProvider: TimelineProvider {
         let snapshot = SharedBatteryStore.load() ?? Self.emptySnapshot
         let now = Date()
         let entry = MouseBatteryEntry(date: now, snapshot: snapshot)
-        // Also nudge running menu bar app in case it hasn't polled recently
         let nextRefresh = Calendar.current.date(byAdding: .minute, value: 15, to: now) ?? now.addingTimeInterval(900)
         completion(Timeline(entries: [entry], policy: .after(nextRefresh)))
     }
@@ -51,6 +50,7 @@ struct MouseBatteryProvider: TimelineProvider {
             MouseBatteryDevice(
                 id: "preview-superlight",
                 name: "PRO X SUPERLIGHT 2 SE",
+                deviceKind: .mouse,
                 percentage: 92,
                 chargingState: .discharging,
                 isWired: false,
@@ -75,6 +75,7 @@ struct MouseBatteryProvider: TimelineProvider {
 
 struct AppleBatteryRingView: View {
     let percentage: Int
+    let symbolName: String
     let isCharging: Bool
     let isSleeping: Bool
     let diameter: CGFloat
@@ -106,7 +107,7 @@ struct AppleBatteryRingView: View {
                     style: StrokeStyle(lineWidth: lineWidth, lineCap: .round)
                 )
 
-            // Progress arc (when charging, leave a clean symmetric cutout at 12 o'clock for the bolt)
+            // Progress arc (symmetric 12 o'clock cutout when charging)
             Circle()
                 .trim(
                     from: isCharging ? 0.045 : 0.0,
@@ -118,12 +119,12 @@ struct AppleBatteryRingView: View {
                 )
                 .rotationEffect(.degrees(-90))
 
-            // Centered mouse icon
-            Image(systemName: isSleeping ? "computermouse" : "computermouse.fill")
-                .font(.system(size: diameter * 0.38, weight: .medium))
+            // Centered device icon (mouse / keyboard / headset / gamepad)
+            Image(systemName: symbolName)
+                .font(.system(size: diameter * 0.37, weight: .medium))
                 .foregroundStyle(isSleeping ? Color.primary.opacity(0.65) : Color.primary)
 
-            // 12 o'clock charging bolt (matches Apple Batteries widget AirPods charging ring)
+            // 12 o'clock charging bolt
             if isCharging {
                 Image(systemName: "bolt.fill")
                     .font(.system(size: lineWidth * 1.45, weight: .bold))
@@ -136,7 +137,7 @@ struct AppleBatteryRingView: View {
     }
 }
 
-// MARK: - Widget Views
+// MARK: - Widget Views (Single & Multi-Device Adaptive)
 
 struct LogiBatteryWidgetEntryView: View {
     @Environment(\.widgetFamily) private var family
@@ -155,110 +156,175 @@ struct LogiBatteryWidgetEntryView: View {
         .containerBackground(.fill.tertiary, for: .widget)
     }
 
-    private var smallView: some View {
-        Group {
-            if let device = entry.snapshot.primaryDevice {
-                VStack(spacing: 8) {
-                    AppleBatteryRingView(
-                        percentage: device.percentage,
-                        isCharging: device.chargingState.isCharging,
-                        isSleeping: device.isSleeping,
-                        diameter: 74,
-                        lineWidth: 8.5
-                    )
-                    .padding(.top, 2)
+    // MARK: Small (1x1)
 
-                    VStack(spacing: 2) {
+    @ViewBuilder
+    private var smallView: some View {
+        let devices = entry.snapshot.devices
+        if devices.isEmpty {
+            disconnectedSmallView
+        } else if devices.count == 1, let device = devices.first {
+            VStack(spacing: 8) {
+                AppleBatteryRingView(
+                    percentage: device.percentage,
+                    symbolName: device.deviceKind.sfSymbolName(sleeping: device.isSleeping),
+                    isCharging: device.chargingState.isCharging,
+                    isSleeping: device.isSleeping,
+                    diameter: 74,
+                    lineWidth: 8.5
+                )
+                .padding(.top, 2)
+
+                VStack(spacing: 2) {
+                    Text("\(device.percentage)%")
+                        .font(.system(size: 21, weight: .semibold, design: .rounded))
+                        .monospacedDigit()
+                        .foregroundStyle(device.isSleeping ? .secondary : .primary)
+
+                    Text(device.isSleeping ? "休眠中" : device.shortName)
+                        .font(.system(size: 10, weight: .medium))
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                        .minimumScaleFactor(0.8)
+                }
+            }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+        } else {
+            // 2-4 devices: Apple Batteries-style 2x2 grid
+            let shown = Array(devices.prefix(4))
+            let columns = [GridItem(.flexible(), spacing: 8), GridItem(.flexible(), spacing: 8)]
+            LazyVGrid(columns: columns, spacing: 10) {
+                ForEach(shown) { device in
+                    VStack(spacing: 3) {
+                        AppleBatteryRingView(
+                            percentage: device.percentage,
+                            symbolName: device.deviceKind.sfSymbolName(sleeping: device.isSleeping),
+                            isCharging: device.chargingState.isCharging,
+                            isSleeping: device.isSleeping,
+                            diameter: 42,
+                            lineWidth: 5
+                        )
                         Text("\(device.percentage)%")
-                            .font(.system(size: 21, weight: .semibold, design: .rounded))
+                            .font(.system(size: 11, weight: .semibold, design: .rounded))
                             .monospacedDigit()
                             .foregroundStyle(device.isSleeping ? .secondary : .primary)
-
-                        Text(device.isSleeping ? "休眠中" : device.shortName)
-                            .font(.system(size: 10, weight: .medium))
-                            .foregroundStyle(.secondary)
-                            .lineLimit(1)
-                            .minimumScaleFactor(0.8)
                     }
                 }
-                .frame(maxWidth: .infinity, maxHeight: .infinity)
-            } else {
-                disconnectedSmallView
             }
+            .padding(2)
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
         }
     }
 
+    // MARK: Medium (2x1)
+
+    @ViewBuilder
     private var mediumView: some View {
-        Group {
-            if let device = entry.snapshot.primaryDevice {
-                HStack(spacing: 18) {
-                    AppleBatteryRingView(
-                        percentage: device.percentage,
-                        isCharging: device.chargingState.isCharging,
-                        isSleeping: device.isSleeping,
-                        diameter: 84,
-                        lineWidth: 9.5
-                    )
+        let devices = entry.snapshot.devices
+        if devices.isEmpty {
+            HStack(spacing: 14) {
+                AppleBatteryRingView(
+                    percentage: 0,
+                    symbolName: "computermouse",
+                    isCharging: false,
+                    isSleeping: true,
+                    diameter: 76,
+                    lineWidth: 8.5
+                )
+                VStack(alignment: .leading, spacing: 4) {
+                    Text("未检测到罗技设备")
+                        .font(.system(size: 14, weight: .semibold))
+                    Text("点击此小组件重新检测")
+                        .font(.system(size: 12))
+                        .foregroundStyle(.secondary)
+                }
+                Spacer(minLength: 0)
+            }
+            .padding(.horizontal, 6)
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+        } else if devices.count == 1, let device = devices.first {
+            // Single device: rich detail card
+            HStack(spacing: 18) {
+                AppleBatteryRingView(
+                    percentage: device.percentage,
+                    symbolName: device.deviceKind.sfSymbolName(sleeping: device.isSleeping),
+                    isCharging: device.chargingState.isCharging,
+                    isSleeping: device.isSleeping,
+                    diameter: 84,
+                    lineWidth: 9.5
+                )
 
-                    VStack(alignment: .leading, spacing: 5) {
-                        Text(device.name)
-                            .font(.system(size: 13, weight: .semibold))
-                            .foregroundStyle(.primary)
-                            .lineLimit(1)
-                            .minimumScaleFactor(0.85)
+                VStack(alignment: .leading, spacing: 5) {
+                    Text(device.name)
+                        .font(.system(size: 13, weight: .semibold))
+                        .foregroundStyle(.primary)
+                        .lineLimit(1)
+                        .minimumScaleFactor(0.85)
 
-                        HStack(alignment: .firstTextBaseline, spacing: 6) {
+                    HStack(alignment: .firstTextBaseline, spacing: 6) {
+                        Text("\(device.percentage)%")
+                            .font(.system(size: 32, weight: .bold, design: .rounded))
+                            .monospacedDigit()
+                            .foregroundStyle(device.isSleeping ? .secondary : .primary)
+
+                        if device.chargingState.isCharging {
+                            Image(systemName: "bolt.fill")
+                                .font(.system(size: 14, weight: .bold))
+                                .foregroundStyle(Color(red: 0.20, green: 0.84, blue: 0.35))
+                        }
+                    }
+
+                    HStack(spacing: 6) {
+                        Text(device.statusDescription)
+                            .font(.system(size: 11, weight: .medium))
+                            .foregroundStyle(.secondary)
+
+                        Text("·")
+                            .foregroundStyle(.tertiary)
+
+                        Text(device.updatedAt, style: .time)
+                            .font(.system(size: 11))
+                            .foregroundStyle(.tertiary)
+                    }
+                }
+
+                Spacer(minLength: 0)
+            }
+            .padding(.horizontal, 6)
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+        } else {
+            // Multi-device (2-4 devices): Apple Batteries-style horizontal row of rings
+            let shown = Array(devices.prefix(4))
+            HStack(spacing: 0) {
+                ForEach(shown) { device in
+                    VStack(spacing: 7) {
+                        AppleBatteryRingView(
+                            percentage: device.percentage,
+                            symbolName: device.deviceKind.sfSymbolName(sleeping: device.isSleeping),
+                            isCharging: device.chargingState.isCharging,
+                            isSleeping: device.isSleeping,
+                            diameter: 60,
+                            lineWidth: 6.8
+                        )
+
+                        VStack(spacing: 1) {
                             Text("\(device.percentage)%")
-                                .font(.system(size: 32, weight: .bold, design: .rounded))
+                                .font(.system(size: 15, weight: .semibold, design: .rounded))
                                 .monospacedDigit()
                                 .foregroundStyle(device.isSleeping ? .secondary : .primary)
 
-                            if device.chargingState.isCharging {
-                                Image(systemName: "bolt.fill")
-                                    .font(.system(size: 14, weight: .bold))
-                                    .foregroundStyle(Color(red: 0.20, green: 0.84, blue: 0.35))
-                            }
-                        }
-
-                        HStack(spacing: 6) {
-                            Text(device.statusDescription)
-                                .font(.system(size: 11, weight: .medium))
+                            Text(device.isSleeping ? "休眠中" : device.shortName)
+                                .font(.system(size: 9.5, weight: .medium))
                                 .foregroundStyle(.secondary)
-
-                            Text("·")
-                                .foregroundStyle(.tertiary)
-
-                            Text(device.updatedAt, style: .time)
-                                .font(.system(size: 11))
-                                .foregroundStyle(.tertiary)
+                                .lineLimit(1)
+                                .minimumScaleFactor(0.75)
                         }
                     }
-
-                    Spacer(minLength: 0)
+                    .frame(maxWidth: .infinity)
                 }
-                .padding(.horizontal, 6)
-                .frame(maxWidth: .infinity, maxHeight: .infinity)
-            } else {
-                HStack(spacing: 14) {
-                    AppleBatteryRingView(
-                        percentage: 0,
-                        isCharging: false,
-                        isSleeping: true,
-                        diameter: 76,
-                        lineWidth: 8.5
-                    )
-                    VStack(alignment: .leading, spacing: 4) {
-                        Text("未检测到罗技鼠标")
-                            .font(.system(size: 14, weight: .semibold))
-                        Text("点击此小组件重新检测")
-                            .font(.system(size: 12))
-                            .foregroundStyle(.secondary)
-                    }
-                    Spacer(minLength: 0)
-                }
-                .padding(.horizontal, 6)
-                .frame(maxWidth: .infinity, maxHeight: .infinity)
             }
+            .padding(.horizontal, 4)
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
         }
     }
 
@@ -266,6 +332,7 @@ struct LogiBatteryWidgetEntryView: View {
         VStack(spacing: 8) {
             AppleBatteryRingView(
                 percentage: 0,
+                symbolName: "computermouse",
                 isCharging: false,
                 isSleeping: true,
                 diameter: 74,
@@ -294,8 +361,8 @@ struct LogiBatteryWidget: Widget {
         StaticConfiguration(kind: kind, provider: MouseBatteryProvider()) { entry in
             LogiBatteryWidgetEntryView(entry: entry)
         }
-        .configurationDisplayName("鼠标电量")
-        .description("实时查看罗技 Lightspeed 无线鼠标电量与充电状态，点击可立即刷新。")
+        .configurationDisplayName("罗技设备电量")
+        .description("实时查看罗技无线鼠标、键盘等外设电量与充电状态，支持多设备同屏显示，点击可立即刷新。")
         .supportedFamilies([.systemSmall, .systemMedium])
     }
 }

@@ -6,6 +6,14 @@ import WidgetKit
 @main
 final class LogiBatteryAppMain {
     static func main() {
+        // Ephemeral isolated banner subprocess: shows glass HUD + chime and exits cleanly,
+        // keeping Metal GPU and CoreAudio completely out of the long-lived menu bar daemon.
+        let args = CommandLine.arguments
+        if args.count >= 3 && args[1] == "--banner" {
+            BatteryBannerController.runStandaloneBannerMode(base64Payload: args[2])
+            return
+        }
+
         let app = NSApplication.shared
         app.setActivationPolicy(.accessory)
         let delegate = AppDelegate()
@@ -29,18 +37,34 @@ final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCent
         }
     }
 
+    private static let timeFormatter: DateFormatter = {
+        let f = DateFormatter()
+        f.dateFormat = "HH:mm:ss"
+        return f
+    }()
+
+    private static let statusFont = NSFont.monospacedDigitSystemFont(ofSize: 12, weight: .medium)
+
     private var statusItem: NSStatusItem!
-    private var watcher: LogitechHardwareWatcher?
+    private var mainMenu: NSMenu!
+    private var dynamicDeviceItems: [NSMenuItem] = []
+    private var thresholdItems: [Int: NSMenuItem] = [:]
+    private var showBothItem: NSMenuItem!
+    private var showIconOnlyItem: NSMenuItem!
+    private var launchAtLoginItem: NSMenuItem!
+
+    private var symbolImageCache: [String: NSImage] = [:]
+    private var lastStatusRenderKey: String = ""
+
+    private var hidController: HIDPPController?
     private var heartbeatTimer: Timer?
     private var currentHeartbeatMode: HeartbeatMode = .off(reason: "init")
-    private let pollQueue = DispatchQueue(label: "local.logibattery.poll", qos: .utility)
+    private var instanceLockFD: Int32 = -1
 
     private var currentSnapshot: BatterySnapshot = SharedBatteryStore.load()
         ?? BatterySnapshot(devices: [], receiverConnected: false, lastPollAt: .distantPast)
-    private var isPolling = false
-    private var lastPollCompletedAt: CFAbsoluteTime = 0
     private var lastSyncLabel: String = "事件驱动"
-    private var notifiedLowBatteryCycle = false
+    private var notifiedLowBatteryDeviceIds: Set<String> = []
 
     // Preferences keys
     private let prefThresholdKey = "lowBatteryThreshold"
@@ -61,8 +85,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCent
         }
         set {
             UserDefaults.standard.set(newValue, forKey: prefThresholdKey)
-            notifiedLowBatteryCycle = false
-            rebuildMenu()
+            notifiedLowBatteryDeviceIds.removeAll()
+            updateMenuPreferenceStates()
+            updateStatusItemAppearance()
         }
     }
 
@@ -76,45 +101,58 @@ final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCent
         set {
             UserDefaults.standard.set(newValue, forKey: prefShowPercentKey)
             updateStatusItemAppearance()
-            rebuildMenu()
+            updateMenuPreferenceStates()
         }
     }
 
     func applicationDidFinishLaunching(_ notification: Notification) {
-        let running = NSRunningApplication.runningApplications(
-            withBundleIdentifier: Bundle.main.bundleIdentifier ?? "local.logibattery.app"
-        )
-        if running.count > 1 {
+        // Atomic kernel-managed single-instance lock (unaffected by ephemeral --banner subprocesses)
+        guard acquireSingleInstanceLock() else {
             NSApp.terminate(nil)
             return
         }
 
         setupNotifications()
-        setupStatusItem()
+        setupStatusItemAndMenu()
         setupObservers()
 
-        // Start Hardware SSE Event-Stream Adapter (0% idle CPU)
-        let hwWatcher = LogitechHardwareWatcher { [weak self] event in
-            self?.handleHardwareEvent(event)
+        // Start unified single-IOHIDManager HID++ 2.0 event-stream controller
+        let controller = HIDPPController(initialDevices: currentSnapshot.devices) { [weak self] event in
+            self?.handleControllerEvent(event)
         }
-        hwWatcher.start()
-        self.watcher = hwWatcher
-
-        // Single initial snapshot poll on launch (also enables Wireless Notifications on receiver)
-        triggerPoll(reason: "launch", force: true)
+        self.hidController = controller
+        controller.start()
     }
 
     func applicationWillTerminate(_ notification: Notification) {
-        watcher?.stop()
+        hidController?.stop()
         heartbeatTimer?.invalidate()
         CFNotificationCenterRemoveEveryObserver(
             CFNotificationCenterGetDarwinNotifyCenter(),
             Unmanaged.passUnretained(self).toOpaque()
         )
         NSWorkspace.shared.notificationCenter.removeObserver(self)
+        if instanceLockFD >= 0 {
+            close(instanceLockFD)
+            instanceLockFD = -1
+        }
     }
 
-    // MARK: - Setup
+    private func acquireSingleInstanceLock() -> Bool {
+        let cachesDir = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Library/Caches")
+        try? FileManager.default.createDirectory(at: cachesDir, withIntermediateDirectories: true)
+        let lockPath = cachesDir.appendingPathComponent("local.logibattery.daemon.lock").path
+        let fd = open(lockPath, O_CREAT | O_RDWR, 0o644)
+        guard fd >= 0 else { return true }
+        if flock(fd, LOCK_EX | LOCK_NB) != 0 {
+            close(fd)
+            return false
+        }
+        instanceLockFD = fd
+        return true
+    }
+
+    // MARK: - Setup (Built Once, Zero-Churn Updates)
 
     private func setupNotifications() {
         let center = UNUserNotificationCenter.current()
@@ -122,10 +160,67 @@ final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCent
         center.requestAuthorization(options: [.alert, .sound]) { _, _ in }
     }
 
-    private func setupStatusItem() {
+    private func setupStatusItemAndMenu() {
         statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
+
+        let menu = NSMenu()
+        menu.autoenablesItems = false
+
+        menu.addItem(.separator())
+
+        let refreshItem = NSMenuItem(title: "立即刷新", action: #selector(menuRefreshClicked), keyEquivalent: "r")
+        refreshItem.target = self
+        menu.addItem(refreshItem)
+
+        menu.addItem(.separator())
+
+        // Low-battery alert submenu
+        let alertRoot = NSMenuItem(title: "低电量提醒", action: nil, keyEquivalent: "")
+        let alertMenu = NSMenu()
+        for threshold in [20, 15, 10, 0] {
+            let label = threshold == 0 ? "关闭提醒" : "低于 \(threshold)% 时提醒"
+            let item = NSMenuItem(title: label, action: #selector(selectThreshold(_:)), keyEquivalent: "")
+            item.tag = threshold
+            item.target = self
+            alertMenu.addItem(item)
+            thresholdItems[threshold] = item
+        }
+        alertMenu.addItem(.separator())
+        let testNotify = NSMenuItem(title: "发送测试提醒", action: #selector(sendTestNotification), keyEquivalent: "")
+        testNotify.target = self
+        alertMenu.addItem(testNotify)
+        alertRoot.submenu = alertMenu
+        menu.addItem(alertRoot)
+
+        // Menu bar display style submenu
+        let displayRoot = NSMenuItem(title: "菜单栏显示", action: nil, keyEquivalent: "")
+        let displayMenu = NSMenu()
+        showBothItem = NSMenuItem(title: "图标 + 电量百分比", action: #selector(setShowPercentOn), keyEquivalent: "")
+        showBothItem.target = self
+        displayMenu.addItem(showBothItem)
+        showIconOnlyItem = NSMenuItem(title: "仅显示图标", action: #selector(setShowPercentOff), keyEquivalent: "")
+        showIconOnlyItem.target = self
+        displayMenu.addItem(showIconOnlyItem)
+        displayRoot.submenu = displayMenu
+        menu.addItem(displayRoot)
+
+        // Launch at login toggle
+        launchAtLoginItem = NSMenuItem(title: "开机自动启动", action: #selector(toggleLaunchAtLogin), keyEquivalent: "")
+        launchAtLoginItem.target = self
+        menu.addItem(launchAtLoginItem)
+
+        menu.addItem(.separator())
+
+        let quitItem = NSMenuItem(title: "退出 LogiBattery", action: #selector(quitApp), keyEquivalent: "q")
+        quitItem.target = self
+        menu.addItem(quitItem)
+
+        self.mainMenu = menu
+        statusItem.menu = menu
+
+        updateMenuPreferenceStates()
+        updateDynamicDeviceMenuItems()
         updateStatusItemAppearance()
-        rebuildMenu()
     }
 
     private func setupObservers() {
@@ -153,36 +248,22 @@ final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCent
 
     @objc private func handleSystemWake() {
         DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) { [weak self] in
-            self?.triggerPoll(reason: "wake", force: true)
+            self?.hidController?.requestRefresh(reason: "wake", fullDiscovery: false, forceWidgetReload: false)
         }
     }
 
     @objc private func handleWidgetRefreshRequest() {
-        triggerPoll(reason: "widgetTap", force: true)
+        hidController?.requestRefresh(reason: "widgetTap", fullDiscovery: false, forceWidgetReload: true)
     }
 
-    // MARK: - Hardware SSE Event Handling
+    // MARK: - Unified Event Handling
 
-    private func handleHardwareEvent(_ event: HardwareStreamEvent) {
+    private func handleControllerEvent(_ event: HIDPPControllerEvent) {
         switch event {
-        case .topologyChanged:
-            // Skip duplicate startup matching callback if we just polled on launch
-            if CFAbsoluteTimeGetCurrent() - lastPollCompletedAt < 2.0 {
-                return
-            }
-            triggerPoll(reason: "usbChange", force: true)
-
-        case let .wirelessLinkChanged(productId, slot, isConnected):
-            if isConnected {
-                // Mouse woke up from sleep — fetch fresh battery snapshot
-                triggerPoll(reason: "linkWake", force: true)
-            } else {
-                // Receiver pushed link-down (mouse entered sleep) — update directly & stop timer (0 polling!)
-                applySleepTransition(productId: productId, slot: slot)
-            }
+        case let .snapshotUpdated(snapshot, syncLabel, forceWidgetReload, _):
+            commitSnapshot(snapshot, syncLabel: syncLabel, forceWidgetReload: forceWidgetReload)
 
         case let .batteryBroadcast(productId, slot, percentage, chargingState):
-            // Pure hardware SSE battery broadcast — zero outgoing USB traffic!
             applyDirectBatteryBroadcast(
                 productId: productId,
                 slot: slot,
@@ -190,8 +271,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCent
                 chargingState: chargingState
             )
 
-        case .unsolicitedActivity:
-            triggerPoll(reason: "hardwareEvent", force: false)
+        case let .deviceEnteredSleep(productId, slot):
+            applySleepTransition(productId: productId, slot: slot)
         }
     }
 
@@ -202,15 +283,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCent
         chargingState: ChargingState
     ) {
         guard let idx = currentSnapshot.devices.firstIndex(where: { $0.productId == productId && $0.slot == slot }) else {
-            triggerPoll(reason: "broadcastNewDevice", force: true)
+            hidController?.requestRefresh(reason: "broadcastNewDevice", fullDiscovery: true, forceWidgetReload: false)
             return
         }
 
         var updatedDevices = currentSnapshot.devices
         let old = updatedDevices[idx]
-        let updated = MouseBatteryDevice(
+        updatedDevices[idx] = MouseBatteryDevice(
             id: old.id,
             name: old.name,
+            deviceKind: old.deviceKind,
             percentage: percentage,
             chargingState: chargingState,
             isWired: old.isWired,
@@ -219,13 +301,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCent
             slot: old.slot,
             updatedAt: Date()
         )
-        updatedDevices[idx] = updated
-
-        let newSnapshot = BatterySnapshot(
-            devices: updatedDevices,
-            receiverConnected: true,
-            lastPollAt: Date()
-        )
+        let newSnapshot = BatterySnapshot(devices: updatedDevices, receiverConnected: true, lastPollAt: Date())
         commitSnapshot(newSnapshot, syncLabel: "硬件推送", forceWidgetReload: false)
     }
 
@@ -240,6 +316,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCent
         updatedDevices[idx] = MouseBatteryDevice(
             id: old.id,
             name: old.name,
+            deviceKind: old.deviceKind,
             percentage: old.percentage,
             chargingState: .discharging,
             isWired: false,
@@ -256,48 +333,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCent
         commitSnapshot(newSnapshot, syncLabel: "休眠零轮询", forceWidgetReload: false)
     }
 
-    // MARK: - Snapshot Polling & Adaptive Heartbeat
-
-    private func triggerPoll(reason: String, force: Bool) {
-        pollQueue.async { [weak self] in
-            guard let self = self, !self.isPolling else { return }
-            if !force && (CFAbsoluteTimeGetCurrent() - self.lastPollCompletedAt) < 3.0 {
-                return
-            }
-            self.isPolling = true
-            self.watcher?.suppressNotifications(for: 2.0)
-            defer {
-                self.lastPollCompletedAt = CFAbsoluteTimeGetCurrent()
-                self.watcher?.suppressNotifications(for: 1.5)
-                self.isPolling = false
-            }
-
-            let previousDevices = self.currentSnapshot.devices
-            let result = HIDPPBatteryReader.pollAllDevices(previousDevices: previousDevices)
-            self.watcher?.updateFeatureDescriptors(result.featureDescriptors)
-
-            let newSnapshot = BatterySnapshot(
-                devices: result.devices,
-                receiverConnected: result.receiverConnected,
-                lastPollAt: Date()
-            )
-
-            let forceReload = (reason == "launch" || reason == "manual" || reason == "widgetTap")
-            let label: String
-            switch reason {
-            case "linkWake": label = "唤醒推送"
-            case "usbChange": label = "插拔事件"
-            case "heartbeat": label = "心跳兜底"
-            case "manual", "widgetTap": label = "手动刷新"
-            default: label = "事件驱动"
-            }
-
-            DispatchQueue.main.async {
-                self.commitSnapshot(newSnapshot, syncLabel: label, forceWidgetReload: forceReload)
-            }
-        }
-    }
-
     private func commitSnapshot(_ newSnapshot: BatterySnapshot, syncLabel: String, forceWidgetReload: Bool) {
         let previousDevices = currentSnapshot.devices
         let meaningfulChange: Bool = {
@@ -305,7 +340,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCent
             for (a, b) in zip(newSnapshot.devices, previousDevices) {
                 if a.name != b.name || a.percentage != b.percentage ||
                     a.chargingState != b.chargingState || a.isWired != b.isWired ||
-                    a.isSleeping != b.isSleeping {
+                    a.isSleeping != b.isSleeping || a.deviceKind != b.deviceKind {
                     return true
                 }
             }
@@ -322,14 +357,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCent
 
         updateStatusItemAppearance()
         rescheduleAdaptiveHeartbeat(for: newSnapshot)
-        rebuildMenu()
-        evaluateLowBatteryNotification(for: newSnapshot)
+        updateDynamicDeviceMenuItems()
+        evaluateLowBatteryNotifications(for: newSnapshot)
     }
 
-    /// Adaptive fallback heartbeat:
-    /// - Receiver unplugged or all mice sleeping -> Timer OFF (0 polling packets; wakes purely on hardware events)
-    /// - Charging -> 60s fallback
-    /// - Active wireless discharging -> 15 min fallback
+    // MARK: - Adaptive Heartbeat (0-Poll While Sleeping)
+
     private func rescheduleAdaptiveHeartbeat(for snapshot: BatterySnapshot) {
         let desiredMode: HeartbeatMode
         if !snapshot.receiverConnected || snapshot.devices.isEmpty {
@@ -350,62 +383,82 @@ final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCent
 
         guard let interval = desiredMode.interval else { return }
         let timer = Timer.scheduledTimer(withTimeInterval: interval, repeats: true) { [weak self] _ in
-            self?.triggerPoll(reason: "heartbeat", force: false)
+            // Single cached 20-byte packet (~6-10ms), no USB re-enumeration
+            self?.hidController?.requestRefresh(reason: "heartbeat", fullDiscovery: false, forceWidgetReload: false)
         }
         timer.tolerance = interval >= 600 ? 60 : 5
         heartbeatTimer = timer
     }
 
-    // MARK: - Dynamic Menu Bar Icon & Title
+    // MARK: - Cached Dynamic Menu Bar Rendering
+
+    private func cachedSymbolImage(name: String, tintKey: String, tintColor: NSColor?) -> NSImage? {
+        let cacheKey = "\(name)|\(tintKey)"
+        if let cached = symbolImageCache[cacheKey] {
+            return cached
+        }
+        let baseCfg = NSImage.SymbolConfiguration(pointSize: 13, weight: .medium)
+        let img: NSImage?
+        if let tint = tintColor {
+            let coloredCfg = baseCfg.applying(.init(paletteColors: [tint]))
+            img = NSImage(systemSymbolName: name, accessibilityDescription: "LogiBattery")?.withSymbolConfiguration(coloredCfg)
+            img?.isTemplate = false
+        } else {
+            img = NSImage(systemSymbolName: name, accessibilityDescription: "LogiBattery")?.withSymbolConfiguration(baseCfg)
+            img?.isTemplate = true
+        }
+        if let img = img {
+            symbolImageCache[cacheKey] = img
+        }
+        return img
+    }
 
     private func updateStatusItemAppearance() {
         guard let button = statusItem?.button else { return }
 
         let device = currentSnapshot.primaryDevice
         let symbolName: String
+        let tintKey: String
         let tintColor: NSColor?
         let percentText: String
 
         if let dev = device {
             if dev.chargingState.isCharging {
                 symbolName = "bolt.fill"
-                tintColor = NSColor.systemGreen
+                tintKey = "green"
+                tintColor = .systemGreen
             } else if dev.isSleeping {
-                symbolName = "computermouse"
+                symbolName = dev.deviceKind.sfSymbolName(sleeping: true)
+                tintKey = "template"
                 tintColor = nil
             } else if lowBatteryThreshold > 0 && dev.percentage <= lowBatteryThreshold {
-                symbolName = "computermouse.fill"
-                tintColor = dev.percentage <= 10 ? NSColor.systemRed : NSColor.systemOrange
+                symbolName = dev.deviceKind.sfSymbolName(sleeping: false)
+                tintKey = dev.percentage <= 10 ? "red" : "orange"
+                tintColor = dev.percentage <= 10 ? .systemRed : .systemOrange
             } else {
-                symbolName = "computermouse.fill"
+                symbolName = dev.deviceKind.sfSymbolName(sleeping: false)
+                tintKey = "template"
                 tintColor = nil
             }
             percentText = " \(dev.percentage)%"
         } else {
             symbolName = "computermouse"
+            tintKey = "template"
             tintColor = nil
             percentText = " --"
         }
 
-        let symbolConfig = NSImage.SymbolConfiguration(pointSize: 13, weight: .medium)
-        if let baseImg = NSImage(systemSymbolName: symbolName, accessibilityDescription: "Mouse Battery")?
-            .withSymbolConfiguration(symbolConfig) {
-            if let tint = tintColor {
-                let coloredConfig = symbolConfig.applying(.init(paletteColors: [tint]))
-                let coloredImg = NSImage(systemSymbolName: symbolName, accessibilityDescription: "Mouse Battery")?
-                    .withSymbolConfiguration(coloredConfig) ?? baseImg
-                coloredImg.isTemplate = false
-                button.image = coloredImg
-            } else {
-                baseImg.isTemplate = true
-                button.image = baseImg
-            }
+        let renderKey = "\(symbolName)|\(tintKey)|\(showMenuBarPercentage)|\(percentText)|\(device?.isSleeping ?? false)"
+        if renderKey == lastStatusRenderKey {
+            return
         }
+        lastStatusRenderKey = renderKey
 
+        button.image = cachedSymbolImage(name: symbolName, tintKey: tintKey, tintColor: tintColor)
         button.imagePosition = showMenuBarPercentage ? .imageLeading : .imageOnly
+
         if showMenuBarPercentage {
-            let font = NSFont.monospacedDigitSystemFont(ofSize: 12, weight: .medium)
-            var attrs: [NSAttributedString.Key: Any] = [.font: font]
+            var attrs: [NSAttributedString.Key: Any] = [.font: Self.statusFont]
             if let dev = device, dev.isSleeping {
                 attrs[.foregroundColor] = NSColor.secondaryLabelColor
             } else if let dev = device, !dev.chargingState.isCharging, lowBatteryThreshold > 0, dev.percentage <= lowBatteryThreshold {
@@ -416,105 +469,74 @@ final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCent
             button.title = ""
         }
 
-        if let dev = device {
+        if currentSnapshot.devices.count > 1 {
+            let summary = currentSnapshot.devices.map { "\($0.shortName): \($0.percentage)%" }.joined(separator: " | ")
+            button.toolTip = summary
+        } else if let dev = device {
             button.toolTip = "\(dev.name) · \(dev.percentage)% (\(dev.statusDescription))"
         } else {
-            button.toolTip = "LogiBattery · 未检测到罗技鼠标"
+            button.toolTip = "LogiBattery · 未检测到罗技设备"
         }
     }
 
-    // MARK: - Menu Construction
+    // MARK: - Zero-Churn In-Place Menu Updates (Multi-Device Aware)
 
-    private func rebuildMenu() {
-        let menu = NSMenu()
-        menu.autoenablesItems = false
+    private func updateDynamicDeviceMenuItems() {
+        guard let menu = mainMenu else { return }
 
-        if let dev = currentSnapshot.primaryDevice {
-            let titleItem = NSMenuItem(title: dev.name, action: nil, keyEquivalent: "")
-            titleItem.isEnabled = false
-            menu.addItem(titleItem)
-
+        // Build target header lines
+        var lines: [String] = []
+        if currentSnapshot.devices.isEmpty {
+            lines.append("未检测到罗技 HID++ 设备")
+        } else if currentSnapshot.devices.count == 1, let dev = currentSnapshot.devices.first {
             let bolt = dev.chargingState.isCharging ? " ⚡" : ""
-            let detailItem = NSMenuItem(
-                title: "电量：\(dev.percentage)%\(bolt) · \(dev.statusDescription)",
-                action: nil,
-                keyEquivalent: ""
-            )
-            detailItem.isEnabled = false
-            menu.addItem(detailItem)
-
-            let formatter = DateFormatter()
-            formatter.dateFormat = "HH:mm:ss"
-            let timeItem = NSMenuItem(
-                title: "上次同步：\(formatter.string(from: dev.updatedAt))（\(lastSyncLabel)）",
-                action: nil,
-                keyEquivalent: ""
-            )
-            timeItem.isEnabled = false
-            menu.addItem(timeItem)
+            lines.append(dev.name)
+            lines.append("电量：\(dev.percentage)%\(bolt) · \(dev.statusDescription)")
+            lines.append("上次同步：\(Self.timeFormatter.string(from: dev.updatedAt))（\(lastSyncLabel)）")
         } else {
-            let emptyItem = NSMenuItem(title: "未检测到罗技 HID++ 设备", action: nil, keyEquivalent: "")
-            emptyItem.isEnabled = false
-            menu.addItem(emptyItem)
+            for dev in currentSnapshot.devices {
+                let bolt = dev.chargingState.isCharging ? " ⚡" : ""
+                lines.append("\(dev.shortName) · \(dev.percentage)%\(bolt)（\(dev.statusDescription)）")
+            }
+            let latest = currentSnapshot.devices.map(\.updatedAt).max() ?? currentSnapshot.lastPollAt
+            lines.append("上次同步：\(Self.timeFormatter.string(from: latest))（\(lastSyncLabel)）")
         }
 
-        menu.addItem(.separator())
+        // Fast path: mutate titles in place when line count hasn't changed (zero NSMenuItem allocations)
+        if lines.count == dynamicDeviceItems.count {
+            for (item, title) in zip(dynamicDeviceItems, lines) {
+                if item.title != title {
+                    item.title = title
+                }
+            }
+            return
+        }
 
-        let refreshItem = NSMenuItem(title: "立即刷新", action: #selector(menuRefreshClicked), keyEquivalent: "r")
-        refreshItem.target = self
-        menu.addItem(refreshItem)
+        // Line count changed: swap only the top header items
+        for item in dynamicDeviceItems {
+            menu.removeItem(item)
+        }
+        dynamicDeviceItems.removeAll(keepingCapacity: true)
 
-        menu.addItem(.separator())
+        for (index, title) in lines.enumerated() {
+            let item = NSMenuItem(title: title, action: nil, keyEquivalent: "")
+            item.isEnabled = false
+            menu.insertItem(item, at: index)
+            dynamicDeviceItems.append(item)
+        }
+    }
 
-        // Low-battery alert submenu
-        let alertRoot = NSMenuItem(title: "低电量提醒", action: nil, keyEquivalent: "")
-        let alertMenu = NSMenu()
-        for threshold in [20, 15, 10, 0] {
-            let label = threshold == 0 ? "关闭提醒" : "低于 \(threshold)% 时提醒"
-            let item = NSMenuItem(title: label, action: #selector(selectThreshold(_:)), keyEquivalent: "")
-            item.tag = threshold
-            item.target = self
+    private func updateMenuPreferenceStates() {
+        for (threshold, item) in thresholdItems {
             item.state = (lowBatteryThreshold == threshold) ? .on : .off
-            alertMenu.addItem(item)
         }
-        alertMenu.addItem(.separator())
-        let testNotify = NSMenuItem(title: "发送测试提醒", action: #selector(sendTestNotification), keyEquivalent: "")
-        testNotify.target = self
-        alertMenu.addItem(testNotify)
-        alertRoot.submenu = alertMenu
-        menu.addItem(alertRoot)
-
-        // Menu bar display style submenu
-        let displayRoot = NSMenuItem(title: "菜单栏显示", action: nil, keyEquivalent: "")
-        let displayMenu = NSMenu()
-        let showBoth = NSMenuItem(title: "图标 + 电量百分比", action: #selector(setShowPercentOn), keyEquivalent: "")
-        showBoth.target = self
-        showBoth.state = showMenuBarPercentage ? .on : .off
-        displayMenu.addItem(showBoth)
-        let showIconOnly = NSMenuItem(title: "仅显示图标", action: #selector(setShowPercentOff), keyEquivalent: "")
-        showIconOnly.target = self
-        showIconOnly.state = showMenuBarPercentage ? .off : .on
-        displayMenu.addItem(showIconOnly)
-        displayRoot.submenu = displayMenu
-        menu.addItem(displayRoot)
-
-        // Launch at login toggle
-        let loginItem = NSMenuItem(title: "开机自动启动", action: #selector(toggleLaunchAtLogin), keyEquivalent: "")
-        loginItem.target = self
-        loginItem.state = isLaunchAtLoginEnabled() ? .on : .off
-        menu.addItem(loginItem)
-
-        menu.addItem(.separator())
-
-        let quitItem = NSMenuItem(title: "退出 LogiBattery", action: #selector(quitApp), keyEquivalent: "q")
-        quitItem.target = self
-        menu.addItem(quitItem)
-
-        statusItem.menu = menu
+        showBothItem?.state = showMenuBarPercentage ? .on : .off
+        showIconOnlyItem?.state = showMenuBarPercentage ? .off : .on
+        launchAtLoginItem?.state = isLaunchAtLoginEnabled() ? .on : .off
     }
 
     @objc private func menuRefreshClicked() {
-        triggerPoll(reason: "manual", force: true)
+        hidController?.requestRefresh(reason: "manual", fullDiscovery: false, forceWidgetReload: true)
     }
 
     @objc private func selectThreshold(_ sender: NSMenuItem) {
@@ -533,44 +555,47 @@ final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCent
         NSApp.terminate(nil)
     }
 
-    // MARK: - Low-Battery Notifications
+    // MARK: - Per-Device Low-Battery Notifications (Isolated Banner Subprocess Fallback)
 
-    private func evaluateLowBatteryNotification(for snapshot: BatterySnapshot) {
+    private func evaluateLowBatteryNotifications(for snapshot: BatterySnapshot) {
         let threshold = lowBatteryThreshold
-        guard threshold > 0, let dev = snapshot.primaryDevice else { return }
+        guard threshold > 0 else { return }
 
-        if dev.chargingState.isPluggedIn || dev.percentage > threshold + 5 {
-            notifiedLowBatteryCycle = false
-            return
+        for dev in snapshot.devices {
+            if dev.chargingState.isPluggedIn || dev.percentage > threshold + 5 {
+                notifiedLowBatteryDeviceIds.remove(dev.id)
+                continue
+            }
+            guard !dev.isSleeping, dev.percentage <= threshold, !notifiedLowBatteryDeviceIds.contains(dev.id) else {
+                continue
+            }
+            notifiedLowBatteryDeviceIds.insert(dev.id)
+            postNotification(
+                title: "\(dev.shortName) 电量低",
+                body: "当前剩余电量 \(dev.percentage)%，请记得及时充电。",
+                percentage: dev.percentage,
+                isLow: true,
+                symbolName: dev.deviceKind.sfSymbolName(sleeping: false)
+            )
         }
-
-        guard !dev.isSleeping, dev.percentage <= threshold, !notifiedLowBatteryCycle else {
-            return
-        }
-
-        notifiedLowBatteryCycle = true
-        postNotification(
-            title: "\(dev.shortName) 电量低",
-            body: "当前剩余电量 \(dev.percentage)%，请记得及时充电。",
-            percentage: dev.percentage,
-            isLow: true
-        )
     }
 
     @objc private func sendTestNotification() {
         let dev = currentSnapshot.primaryDevice
         let name = dev?.shortName ?? "PRO X SUPERLIGHT 2 SE"
         let pct = dev?.percentage ?? 92
+        let symbol = dev?.deviceKind.sfSymbolName(sleeping: false) ?? "computermouse.fill"
         let thresholdText = lowBatteryThreshold > 0 ? "≤ \(lowBatteryThreshold)%" : "当前已关闭"
         postNotification(
             title: "\(name) 电量提醒测试",
-            body: "当前鼠标电量 \(pct)%，低电量提醒（\(thresholdText)）已正常工作。",
+            body: "当前设备电量 \(pct)%，低电量提醒（\(thresholdText)）已正常工作。",
             percentage: pct,
-            isLow: lowBatteryThreshold > 0 && pct <= lowBatteryThreshold
+            isLow: lowBatteryThreshold > 0 && pct <= lowBatteryThreshold,
+            symbolName: symbol
         )
     }
 
-    private func postNotification(title: String, body: String, percentage: Int, isLow: Bool) {
+    private func postNotification(title: String, body: String, percentage: Int, isLow: Bool, symbolName: String) {
         let center = UNUserNotificationCenter.current()
         center.getNotificationSettings { settings in
             if settings.authorizationStatus == .authorized {
@@ -581,13 +606,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCent
                 let req = UNNotificationRequest(identifier: UUID().uuidString, content: content, trigger: nil)
                 center.add(req) { error in
                     if error != nil {
-                        BatteryBannerController.shared.show(title: title, body: body, percentage: percentage, isLow: isLow)
+                        BatteryBannerController.shared.showInIsolatedProcess(
+                            title: title, body: body, percentage: percentage, isLow: isLow, symbolName: symbolName
+                        )
                     }
                 }
             } else {
-                // Local ad-hoc signed builds cannot register with usernotificationsd (UNErrorDomain Code=1);
-                // seamlessly fall back to our native non-activating frosted-glass top-right HUD banner.
-                BatteryBannerController.shared.show(title: title, body: body, percentage: percentage, isLow: isLow)
+                BatteryBannerController.shared.showInIsolatedProcess(
+                    title: title, body: body, percentage: percentage, isLow: isLow, symbolName: symbolName
+                )
             }
         }
     }
@@ -600,7 +627,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCent
         completionHandler([.banner, .sound])
     }
 
-    // MARK: - Launch at Login (User LaunchAgent — reliable without paid notarization)
+    // MARK: - Launch at Login (User LaunchAgent)
 
     private func isLaunchAtLoginEnabled() -> Bool {
         FileManager.default.fileExists(atPath: launchAgentURL.path)
@@ -624,6 +651,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCent
                 try? data.write(to: launchAgentURL, options: .atomic)
             }
         }
-        rebuildMenu()
+        updateMenuPreferenceStates()
     }
 }

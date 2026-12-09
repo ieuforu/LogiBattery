@@ -1,5 +1,42 @@
 import Foundation
 
+public enum DeviceKind: String, Codable, Sendable {
+    case mouse
+    case keyboard
+    case trackpad
+    case headset
+    case gamepad
+    case other
+
+    public func sfSymbolName(sleeping: Bool) -> String {
+        switch self {
+        case .mouse:
+            return sleeping ? "computermouse" : "computermouse.fill"
+        case .keyboard:
+            return sleeping ? "keyboard" : "keyboard.fill"
+        case .trackpad:
+            return sleeping ? "rectangle" : "rectangle.fill"
+        case .headset:
+            return "headphones"
+        case .gamepad:
+            return sleeping ? "gamecontroller" : "gamecontroller.fill"
+        case .other:
+            return sleeping ? "computermouse" : "computermouse.fill"
+        }
+    }
+
+    public static func fromHIDPPDeviceType(_ code: UInt8) -> DeviceKind {
+        switch code {
+        case 0, 2: return .keyboard
+        case 3, 5: return .mouse
+        case 4: return .trackpad
+        case 8: return .headset
+        case 12: return .gamepad
+        default: return .other
+        }
+    }
+}
+
 public enum ChargingState: String, Codable, Sendable {
     case discharging
     case recharging
@@ -48,6 +85,7 @@ public enum ChargingState: String, Codable, Sendable {
 public struct MouseBatteryDevice: Codable, Equatable, Sendable, Identifiable {
     public var id: String
     public var name: String
+    public var deviceKind: DeviceKind
     public var percentage: Int
     public var chargingState: ChargingState
     public var isWired: Bool
@@ -59,6 +97,7 @@ public struct MouseBatteryDevice: Codable, Equatable, Sendable, Identifiable {
     public init(
         id: String,
         name: String,
+        deviceKind: DeviceKind = .mouse,
         percentage: Int,
         chargingState: ChargingState,
         isWired: Bool,
@@ -69,6 +108,7 @@ public struct MouseBatteryDevice: Codable, Equatable, Sendable, Identifiable {
     ) {
         self.id = id
         self.name = name
+        self.deviceKind = deviceKind
         self.percentage = max(0, min(100, percentage))
         self.chargingState = chargingState
         self.isWired = isWired
@@ -76,6 +116,24 @@ public struct MouseBatteryDevice: Codable, Equatable, Sendable, Identifiable {
         self.productId = productId
         self.slot = slot
         self.updatedAt = updatedAt
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case id, name, deviceKind, percentage, chargingState, isWired, isSleeping, productId, slot, updatedAt
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        id = try c.decode(String.self, forKey: .id)
+        name = try c.decode(String.self, forKey: .name)
+        deviceKind = try c.decodeIfPresent(DeviceKind.self, forKey: .deviceKind) ?? .mouse
+        percentage = max(0, min(100, try c.decode(Int.self, forKey: .percentage)))
+        chargingState = try c.decode(ChargingState.self, forKey: .chargingState)
+        isWired = try c.decode(Bool.self, forKey: .isWired)
+        isSleeping = try c.decode(Bool.self, forKey: .isSleeping)
+        productId = try c.decode(Int.self, forKey: .productId)
+        slot = try c.decode(UInt8.self, forKey: .slot)
+        updatedAt = try c.decode(Date.self, forKey: .updatedAt)
     }
 
     /// Compact display name suitable for 1x1 widget (e.g. "PRO X SUPERLIGHT 2 SE" -> "SUPERLIGHT 2 SE")
@@ -87,7 +145,7 @@ public struct MouseBatteryDevice: Codable, Equatable, Sendable, Identifiable {
         if trimmed.uppercased().hasPrefix("LOGITECH ") {
             return String(trimmed.dropFirst(9))
         }
-        return trimmed.isEmpty ? "Logitech 鼠标" : trimmed
+        return trimmed.isEmpty ? "Logitech 设备" : trimmed
     }
 
     public var statusDescription: String {
@@ -115,8 +173,17 @@ public struct BatterySnapshot: Codable, Equatable, Sendable {
         self.lastPollAt = lastPollAt
     }
 
+    /// For menu bar summary: prefer any actively charging device or the lowest-battery awake device.
     public var primaryDevice: MouseBatteryDevice? {
-        devices.first
+        if devices.count <= 1 { return devices.first }
+        if let charging = devices.first(where: { $0.chargingState.isCharging }) {
+            return charging
+        }
+        let awake = devices.filter { !$0.isSleeping }
+        if let lowestAwake = awake.min(by: { $0.percentage < $1.percentage }) {
+            return lowestAwake
+        }
+        return devices.min(by: { $0.percentage < $1.percentage })
     }
 }
 
