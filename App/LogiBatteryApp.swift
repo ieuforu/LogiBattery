@@ -49,6 +49,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCent
     private var mainMenu: NSMenu!
     private var dynamicDeviceItems: [NSMenuItem] = []
     private var thresholdItems: [Int: NSMenuItem] = [:]
+    private var fullChargeNotifyItem: NSMenuItem!
     private var showBothItem: NSMenuItem!
     private var showIconOnlyItem: NSMenuItem!
     private var launchAtLoginItem: NSMenuItem!
@@ -64,10 +65,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCent
     private var currentSnapshot: BatterySnapshot = SharedBatteryStore.load()
         ?? BatterySnapshot(devices: [], receiverConnected: false, lastPollAt: .distantPast)
     private var lastSyncLabel: String = "事件驱动"
-    private var notifiedLowBatteryDeviceIds: Set<String> = []
+    private var notifiedLowBatteryDeviceKeys: Set<String> = []
+    private var activelyChargingDeviceKeys: Set<String> = []
+    private var notifiedFullChargeDeviceKeys: Set<String> = []
 
     // Preferences keys
     private let prefThresholdKey = "lowBatteryThreshold"
+    private let prefFullChargeNotifyKey = "notifyOnFullCharge"
     private let prefShowPercentKey = "showMenuBarPercentage"
 
     private let launchAgentLabel = "local.logibattery.app"
@@ -85,9 +89,22 @@ final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCent
         }
         set {
             UserDefaults.standard.set(newValue, forKey: prefThresholdKey)
-            notifiedLowBatteryDeviceIds.removeAll()
+            notifiedLowBatteryDeviceKeys.removeAll()
             updateMenuPreferenceStates()
             updateStatusItemAppearance()
+        }
+    }
+
+    private var notifyOnFullCharge: Bool {
+        get {
+            if UserDefaults.standard.object(forKey: prefFullChargeNotifyKey) == nil {
+                return true
+            }
+            return UserDefaults.standard.bool(forKey: prefFullChargeNotifyKey)
+        }
+        set {
+            UserDefaults.standard.set(newValue, forKey: prefFullChargeNotifyKey)
+            updateMenuPreferenceStates()
         }
     }
 
@@ -191,6 +208,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCent
         alertMenu.addItem(testNotify)
         alertRoot.submenu = alertMenu
         menu.addItem(alertRoot)
+
+        // Full-charge alert toggle
+        fullChargeNotifyItem = NSMenuItem(title: "充满电提醒", action: #selector(toggleFullChargeNotify), keyEquivalent: "")
+        fullChargeNotifyItem.target = self
+        menu.addItem(fullChargeNotifyItem)
 
         // Menu bar display style submenu
         let displayRoot = NSMenuItem(title: "菜单栏显示", action: nil, keyEquivalent: "")
@@ -358,7 +380,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCent
         updateStatusItemAppearance()
         rescheduleAdaptiveHeartbeat(for: newSnapshot)
         updateDynamicDeviceMenuItems()
-        evaluateLowBatteryNotifications(for: newSnapshot)
+        evaluateBatteryNotifications(for: newSnapshot)
     }
 
     // MARK: - Adaptive Heartbeat (0-Poll While Sleeping)
@@ -448,7 +470,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCent
             percentText = " --"
         }
 
-        let renderKey = "\(symbolName)|\(tintKey)|\(showMenuBarPercentage)|\(percentText)|\(device?.isSleeping ?? false)"
+        let renderKey = "\(symbolName)|\(tintKey)|\(showMenuBarPercentage)|\(percentText)|\(device?.isSleeping ?? false)|\(device?.chargingState.rawValue ?? "")|\(device?.isWired ?? false)|\(currentSnapshot.devices.count)"
         if renderKey == lastStatusRenderKey {
             return
         }
@@ -530,6 +552,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCent
         for (threshold, item) in thresholdItems {
             item.state = (lowBatteryThreshold == threshold) ? .on : .off
         }
+        fullChargeNotifyItem?.state = notifyOnFullCharge ? .on : .off
         showBothItem?.state = showMenuBarPercentage ? .on : .off
         showIconOnlyItem?.state = showMenuBarPercentage ? .off : .on
         launchAtLoginItem?.state = isLaunchAtLoginEnabled() ? .on : .off
@@ -541,6 +564,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCent
 
     @objc private func selectThreshold(_ sender: NSMenuItem) {
         lowBatteryThreshold = sender.tag
+    }
+
+    @objc private func toggleFullChargeNotify() {
+        notifyOnFullCharge.toggle()
     }
 
     @objc private func setShowPercentOn() {
@@ -555,21 +582,57 @@ final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCent
         NSApp.terminate(nil)
     }
 
-    // MARK: - Per-Device Low-Battery Notifications (Isolated Banner Subprocess Fallback)
+    // MARK: - Per-Device Low-Battery & Full-Charge Notifications (Isolated Banner Subprocess Fallback)
 
-    private func evaluateLowBatteryNotifications(for snapshot: BatterySnapshot) {
+    /// Stable key across wired (USB-C) and wireless (receiver) transports for the same physical device.
+    private func deviceNotificationKey(for dev: MouseBatteryDevice) -> String {
+        let normalized = dev.name.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return normalized.isEmpty ? dev.id : normalized
+    }
+
+    private func evaluateBatteryNotifications(for snapshot: BatterySnapshot) {
         let threshold = lowBatteryThreshold
-        guard threshold > 0 else { return }
 
         for dev in snapshot.devices {
+            let key = deviceNotificationKey(for: dev)
+
+            // 1. Full-charge transition tracking (only fires after actively charging in this cycle)
+            let reachedFullCharge = dev.chargingState == .full
+                || (dev.isWired && dev.percentage >= 100 && !dev.chargingState.isCharging && dev.chargingState != .error)
+            if dev.chargingState.isCharging {
+                activelyChargingDeviceKeys.insert(key)
+                if dev.percentage <= 95 {
+                    notifiedFullChargeDeviceKeys.remove(key)
+                }
+            } else if reachedFullCharge {
+                if notifyOnFullCharge,
+                   activelyChargingDeviceKeys.contains(key),
+                   !notifiedFullChargeDeviceKeys.contains(key) {
+                    notifiedFullChargeDeviceKeys.insert(key)
+                    activelyChargingDeviceKeys.remove(key)
+                    postNotification(
+                        title: "\(dev.shortName) 已充满电",
+                        body: "当前电量 \(dev.percentage)%，可以拔掉充电线换回无线接收器了。",
+                        percentage: dev.percentage,
+                        isLow: false,
+                        symbolName: dev.deviceKind.sfSymbolName(sleeping: false)
+                    )
+                }
+            } else if !dev.chargingState.isPluggedIn && !dev.isWired {
+                activelyChargingDeviceKeys.remove(key)
+                notifiedFullChargeDeviceKeys.remove(key)
+            }
+
+            // 2. Low-battery alert tracking
+            guard threshold > 0 else { continue }
             if dev.chargingState.isPluggedIn || dev.percentage > threshold + 5 {
-                notifiedLowBatteryDeviceIds.remove(dev.id)
+                notifiedLowBatteryDeviceKeys.remove(key)
                 continue
             }
-            guard !dev.isSleeping, dev.percentage <= threshold, !notifiedLowBatteryDeviceIds.contains(dev.id) else {
+            guard !dev.isSleeping, dev.percentage <= threshold, !notifiedLowBatteryDeviceKeys.contains(key) else {
                 continue
             }
-            notifiedLowBatteryDeviceIds.insert(dev.id)
+            notifiedLowBatteryDeviceKeys.insert(key)
             postNotification(
                 title: "\(dev.shortName) 电量低",
                 body: "当前剩余电量 \(dev.percentage)%，请记得及时充电。",
