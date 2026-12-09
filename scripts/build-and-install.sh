@@ -11,7 +11,7 @@ xcodebuild \
   -project "$ROOT_DIR/LogiBattery.xcodeproj" \
   -target LogiBattery \
   -configuration Release \
-  ONLY_ACTIVE_ARCH=YES \
+  ARCHS="$(uname -m)" \
   CONFIGURATION_BUILD_DIR="$BUILD_DIR" \
   build
 

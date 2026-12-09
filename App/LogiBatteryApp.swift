@@ -15,14 +15,31 @@ final class LogiBatteryAppMain {
 }
 
 final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCenterDelegate {
+    private enum HeartbeatMode: Equatable {
+        case off(reason: String)
+        case charging        // 60s fallback while plugged in & charging
+        case activeWireless  // 15m fallback while active on wireless
+
+        var interval: TimeInterval? {
+            switch self {
+            case .off: return nil
+            case .charging: return 60
+            case .activeWireless: return 900
+            }
+        }
+    }
+
     private var statusItem: NSStatusItem!
     private var watcher: LogitechHardwareWatcher?
-    private var pollTimer: Timer?
+    private var heartbeatTimer: Timer?
+    private var currentHeartbeatMode: HeartbeatMode = .off(reason: "init")
     private let pollQueue = DispatchQueue(label: "local.logibattery.poll", qos: .utility)
 
     private var currentSnapshot: BatterySnapshot = SharedBatteryStore.load()
         ?? BatterySnapshot(devices: [], receiverConnected: false, lastPollAt: .distantPast)
     private var isPolling = false
+    private var lastPollCompletedAt: CFAbsoluteTime = 0
+    private var lastSyncLabel: String = "事件驱动"
     private var notifiedLowBatteryCycle = false
 
     // Preferences keys
@@ -64,8 +81,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCent
     }
 
     func applicationDidFinishLaunching(_ notification: Notification) {
-        // Ensure only one instance runs
-        let running = NSRunningApplication.runningApplications(withBundleIdentifier: Bundle.main.bundleIdentifier ?? "local.logibattery.app")
+        let running = NSRunningApplication.runningApplications(
+            withBundleIdentifier: Bundle.main.bundleIdentifier ?? "local.logibattery.app"
+        )
         if running.count > 1 {
             NSApp.terminate(nil)
             return
@@ -75,26 +93,20 @@ final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCent
         setupStatusItem()
         setupObservers()
 
-        // Start event-driven IOKit USB & HID++ broadcast watcher (0% idle CPU)
-        let hwWatcher = LogitechHardwareWatcher { [weak self] in
-            self?.triggerPoll(reason: "hardwareEvent")
+        // Start Hardware SSE Event-Stream Adapter (0% idle CPU)
+        let hwWatcher = LogitechHardwareWatcher { [weak self] event in
+            self?.handleHardwareEvent(event)
         }
         hwWatcher.start()
         self.watcher = hwWatcher
 
-        // Gentle fallback timer every 5 minutes (300s)
-        pollTimer = Timer.scheduledTimer(withTimeInterval: 300, repeats: true) { [weak self] _ in
-            self?.triggerPoll(reason: "timer")
-        }
-        pollTimer?.tolerance = 30
-
-        // Immediate initial poll
-        triggerPoll(reason: "launch")
+        // Single initial snapshot poll on launch (also enables Wireless Notifications on receiver)
+        triggerPoll(reason: "launch", force: true)
     }
 
     func applicationWillTerminate(_ notification: Notification) {
         watcher?.stop()
-        pollTimer?.invalidate()
+        heartbeatTimer?.invalidate()
         CFNotificationCenterRemoveEveryObserver(
             CFNotificationCenterGetDarwinNotifyCenter(),
             Unmanaged.passUnretained(self).toOpaque()
@@ -117,7 +129,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCent
     }
 
     private func setupObservers() {
-        // Refresh when Mac wakes from sleep
         NSWorkspace.shared.notificationCenter.addObserver(
             self,
             selector: #selector(handleSystemWake),
@@ -125,7 +136,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCent
             object: nil
         )
 
-        // Listen for interactive refresh requests from the sandboxed WidgetKit extension via Darwin notifications
         let observer = Unmanaged.passUnretained(self).toOpaque()
         CFNotificationCenterAddObserver(
             CFNotificationCenterGetDarwinNotifyCenter(),
@@ -143,58 +153,207 @@ final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCent
 
     @objc private func handleSystemWake() {
         DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) { [weak self] in
-            self?.triggerPoll(reason: "wake")
+            self?.triggerPoll(reason: "wake", force: true)
         }
     }
 
     @objc private func handleWidgetRefreshRequest() {
-        triggerPoll(reason: "widgetTap")
+        triggerPoll(reason: "widgetTap", force: true)
     }
 
-    // MARK: - Polling & State Sync
+    // MARK: - Hardware SSE Event Handling
 
-    private func triggerPoll(reason: String) {
+    private func handleHardwareEvent(_ event: HardwareStreamEvent) {
+        switch event {
+        case .topologyChanged:
+            // Skip duplicate startup matching callback if we just polled on launch
+            if CFAbsoluteTimeGetCurrent() - lastPollCompletedAt < 2.0 {
+                return
+            }
+            triggerPoll(reason: "usbChange", force: true)
+
+        case let .wirelessLinkChanged(productId, slot, isConnected):
+            if isConnected {
+                // Mouse woke up from sleep — fetch fresh battery snapshot
+                triggerPoll(reason: "linkWake", force: true)
+            } else {
+                // Receiver pushed link-down (mouse entered sleep) — update directly & stop timer (0 polling!)
+                applySleepTransition(productId: productId, slot: slot)
+            }
+
+        case let .batteryBroadcast(productId, slot, percentage, chargingState):
+            // Pure hardware SSE battery broadcast — zero outgoing USB traffic!
+            applyDirectBatteryBroadcast(
+                productId: productId,
+                slot: slot,
+                percentage: percentage,
+                chargingState: chargingState
+            )
+
+        case .unsolicitedActivity:
+            triggerPoll(reason: "hardwareEvent", force: false)
+        }
+    }
+
+    private func applyDirectBatteryBroadcast(
+        productId: Int,
+        slot: UInt8,
+        percentage: Int,
+        chargingState: ChargingState
+    ) {
+        guard let idx = currentSnapshot.devices.firstIndex(where: { $0.productId == productId && $0.slot == slot }) else {
+            triggerPoll(reason: "broadcastNewDevice", force: true)
+            return
+        }
+
+        var updatedDevices = currentSnapshot.devices
+        let old = updatedDevices[idx]
+        let updated = MouseBatteryDevice(
+            id: old.id,
+            name: old.name,
+            percentage: percentage,
+            chargingState: chargingState,
+            isWired: old.isWired,
+            isSleeping: false,
+            productId: old.productId,
+            slot: old.slot,
+            updatedAt: Date()
+        )
+        updatedDevices[idx] = updated
+
+        let newSnapshot = BatterySnapshot(
+            devices: updatedDevices,
+            receiverConnected: true,
+            lastPollAt: Date()
+        )
+        commitSnapshot(newSnapshot, syncLabel: "硬件推送", forceWidgetReload: false)
+    }
+
+    private func applySleepTransition(productId: Int, slot: UInt8) {
+        guard let idx = currentSnapshot.devices.firstIndex(where: { $0.productId == productId && $0.slot == slot && !$0.isWired }) else {
+            return
+        }
+        var updatedDevices = currentSnapshot.devices
+        let old = updatedDevices[idx]
+        guard !old.isSleeping else { return }
+
+        updatedDevices[idx] = MouseBatteryDevice(
+            id: old.id,
+            name: old.name,
+            percentage: old.percentage,
+            chargingState: .discharging,
+            isWired: false,
+            isSleeping: true,
+            productId: old.productId,
+            slot: old.slot,
+            updatedAt: old.updatedAt
+        )
+        let newSnapshot = BatterySnapshot(
+            devices: updatedDevices,
+            receiverConnected: currentSnapshot.receiverConnected,
+            lastPollAt: Date()
+        )
+        commitSnapshot(newSnapshot, syncLabel: "休眠零轮询", forceWidgetReload: false)
+    }
+
+    // MARK: - Snapshot Polling & Adaptive Heartbeat
+
+    private func triggerPoll(reason: String, force: Bool) {
         pollQueue.async { [weak self] in
             guard let self = self, !self.isPolling else { return }
+            if !force && (CFAbsoluteTimeGetCurrent() - self.lastPollCompletedAt) < 3.0 {
+                return
+            }
             self.isPolling = true
             self.watcher?.suppressNotifications(for: 2.0)
             defer {
+                self.lastPollCompletedAt = CFAbsoluteTimeGetCurrent()
                 self.watcher?.suppressNotifications(for: 1.5)
                 self.isPolling = false
             }
 
             let previousDevices = self.currentSnapshot.devices
             let result = HIDPPBatteryReader.pollAllDevices(previousDevices: previousDevices)
+            self.watcher?.updateFeatureDescriptors(result.featureDescriptors)
+
             let newSnapshot = BatterySnapshot(
                 devices: result.devices,
                 receiverConnected: result.receiverConnected,
                 lastPollAt: Date()
             )
 
-            let meaningfulChange: Bool = {
-                guard newSnapshot.devices.count == previousDevices.count else { return true }
-                for (a, b) in zip(newSnapshot.devices, previousDevices) {
-                    if a.name != b.name || a.percentage != b.percentage ||
-                        a.chargingState != b.chargingState || a.isWired != b.isWired ||
-                        a.isSleeping != b.isSleeping {
-                        return true
-                    }
-                }
-                return false
-            }()
-
-            SharedBatteryStore.save(newSnapshot)
-            if meaningfulChange || reason == "launch" || reason == "manual" || reason == "widgetTap" {
-                WidgetCenter.shared.reloadAllTimelines()
+            let forceReload = (reason == "launch" || reason == "manual" || reason == "widgetTap")
+            let label: String
+            switch reason {
+            case "linkWake": label = "唤醒推送"
+            case "usbChange": label = "插拔事件"
+            case "heartbeat": label = "心跳兜底"
+            case "manual", "widgetTap": label = "手动刷新"
+            default: label = "事件驱动"
             }
 
             DispatchQueue.main.async {
-                self.currentSnapshot = newSnapshot
-                self.updateStatusItemAppearance()
-                self.rebuildMenu()
-                self.evaluateLowBatteryNotification(for: newSnapshot)
+                self.commitSnapshot(newSnapshot, syncLabel: label, forceWidgetReload: forceReload)
             }
         }
+    }
+
+    private func commitSnapshot(_ newSnapshot: BatterySnapshot, syncLabel: String, forceWidgetReload: Bool) {
+        let previousDevices = currentSnapshot.devices
+        let meaningfulChange: Bool = {
+            guard newSnapshot.devices.count == previousDevices.count else { return true }
+            for (a, b) in zip(newSnapshot.devices, previousDevices) {
+                if a.name != b.name || a.percentage != b.percentage ||
+                    a.chargingState != b.chargingState || a.isWired != b.isWired ||
+                    a.isSleeping != b.isSleeping {
+                    return true
+                }
+            }
+            return false
+        }()
+
+        currentSnapshot = newSnapshot
+        lastSyncLabel = syncLabel
+
+        SharedBatteryStore.save(newSnapshot)
+        if meaningfulChange || forceWidgetReload {
+            WidgetCenter.shared.reloadAllTimelines()
+        }
+
+        updateStatusItemAppearance()
+        rescheduleAdaptiveHeartbeat(for: newSnapshot)
+        rebuildMenu()
+        evaluateLowBatteryNotification(for: newSnapshot)
+    }
+
+    /// Adaptive fallback heartbeat:
+    /// - Receiver unplugged or all mice sleeping -> Timer OFF (0 polling packets; wakes purely on hardware events)
+    /// - Charging -> 60s fallback
+    /// - Active wireless discharging -> 15 min fallback
+    private func rescheduleAdaptiveHeartbeat(for snapshot: BatterySnapshot) {
+        let desiredMode: HeartbeatMode
+        if !snapshot.receiverConnected || snapshot.devices.isEmpty {
+            desiredMode = .off(reason: "未连接")
+        } else if snapshot.devices.allSatisfy({ $0.isSleeping }) {
+            desiredMode = .off(reason: "休眠零轮询")
+        } else if snapshot.devices.contains(where: { $0.chargingState.isCharging }) {
+            desiredMode = .charging
+        } else {
+            desiredMode = .activeWireless
+        }
+
+        guard desiredMode != currentHeartbeatMode else { return }
+        currentHeartbeatMode = desiredMode
+
+        heartbeatTimer?.invalidate()
+        heartbeatTimer = nil
+
+        guard let interval = desiredMode.interval else { return }
+        let timer = Timer.scheduledTimer(withTimeInterval: interval, repeats: true) { [weak self] _ in
+            self?.triggerPoll(reason: "heartbeat", force: false)
+        }
+        timer.tolerance = interval >= 600 ? 60 : 5
+        heartbeatTimer = timer
     }
 
     // MARK: - Dynamic Menu Bar Icon & Title
@@ -287,7 +446,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCent
             let formatter = DateFormatter()
             formatter.dateFormat = "HH:mm:ss"
             let timeItem = NSMenuItem(
-                title: "上次读取：\(formatter.string(from: dev.updatedAt))",
+                title: "上次同步：\(formatter.string(from: dev.updatedAt))（\(lastSyncLabel)）",
                 action: nil,
                 keyEquivalent: ""
             )
@@ -355,7 +514,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCent
     }
 
     @objc private func menuRefreshClicked() {
-        triggerPoll(reason: "manual")
+        triggerPoll(reason: "manual", force: true)
     }
 
     @objc private func selectThreshold(_ sender: NSMenuItem) {
@@ -415,7 +574,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCent
         UNUserNotificationCenter.current().add(req) { _ in }
     }
 
-    // Show notification banner even while active
     func userNotificationCenter(
         _ center: UNUserNotificationCenter,
         willPresent notification: UNNotification,

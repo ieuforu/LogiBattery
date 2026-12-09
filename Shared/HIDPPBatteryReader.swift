@@ -2,32 +2,58 @@ import Foundation
 import IOKit
 import IOKit.hid
 
+/// Describes a discovered HID++ 2.0 battery feature on a specific device/slot so
+/// incoming unsolicited hardware broadcasts can be decoded directly without re-polling.
+public struct BatteryFeatureDescriptor: Equatable, Sendable {
+    public let productId: Int
+    public let slot: UInt8
+    public let featureId: UInt16
+    public let featureIndex: UInt8
+}
+
+/// Hardware push events emitted by `LogitechHardwareWatcher` (USB/HID++ SSE stream).
+public enum HardwareStreamEvent: Sendable {
+    /// USB device attached or removed (e.g., USB-C charging cable or receiver plugged/unplugged).
+    case topologyChanged
+    /// Receiver pushed HID++ 1.0 `0x41` wireless link-state transition (sleep / wake).
+    case wirelessLinkChanged(productId: Int, slot: UInt8, isConnected: Bool)
+    /// Device pushed an unsolicited HID++ 2.0 battery broadcast (`swId == 0`) — zero extra poll needed.
+    case batteryBroadcast(productId: Int, slot: UInt8, percentage: Int, chargingState: ChargingState)
+    /// Unrecognized unsolicited HID++ broadcast that may indicate state change.
+    case unsolicitedActivity
+}
+
 /// Pure Swift IOKit HID++ 2.0 reader for Logitech wireless receivers (Lightspeed/Bolt/Unifying)
 /// and wired Logitech HID++ devices. Accesses Vendor UsagePage 0xFF00 so macOS Input Monitoring is not required.
 public final class HIDPPBatteryReader {
-    private static let logitechVendorID = 0x046D
-    private static let vendorUsagePage = 0xFF00
-    private static let lightspeedReceiverPIDs: Set<Int> = [
+    static let logitechVendorID = 0x046D
+    static let vendorUsagePage = 0xFF00
+    static let lightspeedReceiverPIDs: Set<Int> = [
         0xC539, 0xC53F, 0xC541, 0xC545, 0xC547, 0xC54D
     ]
-    private static let multiSlotReceiverPIDs: Set<Int> = [
+    static let multiSlotReceiverPIDs: Set<Int> = [
         0xC52B, 0xC52F, 0xC532, 0xC534, // Unifying / Nano
         0xC548 // Logi Bolt
     ]
 
     // HID++ 2.0 Feature IDs
-    private static let featureDeviceNameType: UInt16 = 0x0005
-    private static let featureBatteryStatus: UInt16 = 0x1000
-    private static let featureBatteryVoltage: UInt16 = 0x1001
-    private static let featureUnifiedBattery: UInt16 = 0x1004
+    static let featureDeviceNameType: UInt16 = 0x0005
+    static let featureBatteryStatus: UInt16 = 0x1000
+    static let featureBatteryVoltage: UInt16 = 0x1001
+    static let featureUnifiedBattery: UInt16 = 0x1004
 
     public struct PollResult {
         public let devices: [MouseBatteryDevice]
         public let receiverConnected: Bool
+        public let featureDescriptors: [BatteryFeatureDescriptor]
     }
 
-    /// Performs a synchronous, fast (~40-80ms) HID++ 2.0 query of all connected Logitech devices.
-    /// Must be called on a thread with an active RunLoop (or creates/drives the current thread's RunLoop).
+    static func isReceiverPID(_ pid: Int) -> Bool {
+        lightspeedReceiverPIDs.contains(pid) || multiSlotReceiverPIDs.contains(pid)
+    }
+
+    /// Performs a synchronous, fast (~40-60ms) HID++ 2.0 query of all connected Logitech devices.
+    /// Also ensures Wireless Notifications (HID++ 1.0 register 0x00, p1 bit 0) is enabled on receivers.
     public static func pollAllDevices(previousDevices: [MouseBatteryDevice] = []) -> PollResult {
         let manager = IOHIDManagerCreate(kCFAllocatorDefault, IOOptionBits(kIOHIDOptionsTypeNone))
         let matching: [String: Any] = [
@@ -37,17 +63,18 @@ public final class HIDPPBatteryReader {
         IOHIDManagerSetDeviceMatching(manager, matching as CFDictionary)
         let openMgr = IOHIDManagerOpen(manager, IOOptionBits(kIOHIDOptionsTypeNone))
         guard openMgr == kIOReturnSuccess else {
-            return PollResult(devices: [], receiverConnected: false)
+            return PollResult(devices: [], receiverConnected: false, featureDescriptors: [])
         }
         defer {
             IOHIDManagerClose(manager, IOOptionBits(kIOHIDOptionsTypeNone))
         }
 
         guard let hidDevices = IOHIDManagerCopyDevices(manager) as? Set<IOHIDDevice>, !hidDevices.isEmpty else {
-            return PollResult(devices: [], receiverConnected: false)
+            return PollResult(devices: [], receiverConnected: false, featureDescriptors: [])
         }
 
         var foundDevices: [MouseBatteryDevice] = []
+        var descriptors: [BatteryFeatureDescriptor] = []
         var anyReceiverOrDevice = false
 
         for hidDevice in hidDevices {
@@ -63,20 +90,28 @@ public final class HIDPPBatteryReader {
             guard session.open() else { continue }
             defer { session.close() }
 
+            if isLightspeed || isMultiSlot {
+                // Ensure the receiver forwards wireless link & battery notifications to the host (read-modify-write)
+                session.ensureWirelessNotificationsEnabled()
+            }
+
             if isLightspeed {
-                if let dev = queryDevice(session: session, pid: pid, slot: 1, isWired: false) {
+                if let (dev, desc) = queryDevice(session: session, pid: pid, slot: 1, isWired: false) {
                     foundDevices.append(dev)
+                    descriptors.append(desc)
                 }
             } else if isMultiSlot {
                 for slot: UInt8 in 1...6 {
-                    if let dev = queryDevice(session: session, pid: pid, slot: slot, isWired: false) {
+                    if let (dev, desc) = queryDevice(session: session, pid: pid, slot: slot, isWired: false) {
                         foundDevices.append(dev)
+                        descriptors.append(desc)
                     }
                 }
             } else {
                 // Direct USB wired Logitech device (e.g. PRO X SUPERLIGHT 2 SE plugged in via USB-C: 0xC09B)
-                if let dev = queryDevice(session: session, pid: pid, slot: 0xFF, isWired: true) {
+                if let (dev, desc) = queryDevice(session: session, pid: pid, slot: 0xFF, isWired: true) {
                     foundDevices.append(dev)
+                    descriptors.append(desc)
                 }
             }
         }
@@ -85,7 +120,6 @@ public final class HIDPPBatteryReader {
         var deduped: [MouseBatteryDevice] = []
         for dev in foundDevices {
             if let existingIdx = deduped.firstIndex(where: { $0.name.caseInsensitiveCompare(dev.name) == .orderedSame }) {
-                // Prefer wired or charging reading
                 if dev.isWired || dev.chargingState.isCharging {
                     deduped[existingIdx] = dev
                 }
@@ -110,22 +144,26 @@ public final class HIDPPBatteryReader {
                     updatedAt: prev.updatedAt
                 )
             }
-            return PollResult(devices: sleepingDevices, receiverConnected: true)
+            return PollResult(devices: sleepingDevices, receiverConnected: true, featureDescriptors: descriptors)
         }
 
-        return PollResult(devices: deduped, receiverConnected: anyReceiverOrDevice)
+        return PollResult(devices: deduped, receiverConnected: anyReceiverOrDevice, featureDescriptors: descriptors)
     }
 
-    private static func queryDevice(session: DeviceSession, pid: Int, slot: UInt8, isWired: Bool) -> MouseBatteryDevice? {
+    private static func queryDevice(
+        session: DeviceSession,
+        pid: Int,
+        slot: UInt8,
+        isWired: Bool
+    ) -> (MouseBatteryDevice, BatteryFeatureDescriptor)? {
         // 1. Try Unified Battery (0x1004) first (PRO X SUPERLIGHT 2 SE & modern Logitech devices)
         if let feat = session.getFeatureIndex(devIdx: slot, featureId: featureUnifiedBattery),
            let resp = session.request(devIdx: slot, featureIdx: feat, function: 0x01),
            resp.count >= 7, resp[2] != 0xFF, resp[2] != 0x8F {
             let soc = Int(resp[4])
-            let rawCharge = resp[6]
-            let charging = parseUnifiedChargingStatus(rawCharge)
+            let charging = parseUnifiedChargingStatus(resp[6])
             let name = session.getDeviceName(devIdx: slot) ?? "Logitech 鼠标"
-            return MouseBatteryDevice(
+            let device = MouseBatteryDevice(
                 id: "\(pid)-\(slot)-\(name)",
                 name: name,
                 percentage: soc,
@@ -136,6 +174,8 @@ public final class HIDPPBatteryReader {
                 slot: slot,
                 updatedAt: Date()
             )
+            let desc = BatteryFeatureDescriptor(productId: pid, slot: slot, featureId: featureUnifiedBattery, featureIndex: feat)
+            return (device, desc)
         }
 
         // 2. Fallback: Battery Status (0x1000)
@@ -143,10 +183,9 @@ public final class HIDPPBatteryReader {
            let resp = session.request(devIdx: slot, featureIdx: feat, function: 0x00),
            resp.count >= 7, resp[2] != 0xFF, resp[2] != 0x8F {
             let soc = Int(resp[4])
-            let rawStatus = resp[6]
-            let charging = parseLegacyChargingStatus(rawStatus)
+            let charging = parseLegacyChargingStatus(resp[6])
             let name = session.getDeviceName(devIdx: slot) ?? "Logitech 鼠标"
-            return MouseBatteryDevice(
+            let device = MouseBatteryDevice(
                 id: "\(pid)-\(slot)-\(name)",
                 name: name,
                 percentage: soc,
@@ -157,6 +196,8 @@ public final class HIDPPBatteryReader {
                 slot: slot,
                 updatedAt: Date()
             )
+            let desc = BatteryFeatureDescriptor(productId: pid, slot: slot, featureId: featureBatteryStatus, featureIndex: feat)
+            return (device, desc)
         }
 
         // 3. Fallback: Battery Voltage (0x1001)
@@ -170,7 +211,7 @@ public final class HIDPPBatteryReader {
             let isFull = (flags & 0xC0) == 0xC0
             let charging: ChargingState = isFull ? .full : (isCharging ? .recharging : .discharging)
             let name = session.getDeviceName(devIdx: slot) ?? "Logitech 鼠标"
-            return MouseBatteryDevice(
+            let device = MouseBatteryDevice(
                 id: "\(pid)-\(slot)-\(name)",
                 name: name,
                 percentage: soc,
@@ -181,12 +222,14 @@ public final class HIDPPBatteryReader {
                 slot: slot,
                 updatedAt: Date()
             )
+            let desc = BatteryFeatureDescriptor(productId: pid, slot: slot, featureId: featureBatteryVoltage, featureIndex: feat)
+            return (device, desc)
         }
 
         return nil
     }
 
-    private static func parseUnifiedChargingStatus(_ code: UInt8) -> ChargingState {
+    static func parseUnifiedChargingStatus(_ code: UInt8) -> ChargingState {
         switch code {
         case 0: return .discharging
         case 1: return .recharging
@@ -198,7 +241,7 @@ public final class HIDPPBatteryReader {
         }
     }
 
-    private static func parseLegacyChargingStatus(_ code: UInt8) -> ChargingState {
+    static func parseLegacyChargingStatus(_ code: UInt8) -> ChargingState {
         switch code {
         case 0: return .discharging
         case 1, 2: return .recharging
@@ -210,7 +253,7 @@ public final class HIDPPBatteryReader {
     }
 
     /// Standard Li-Ion discharge curve approximation for legacy HID++ 0x1001 voltage-only mice
-    private static func voltageToPercentage(millivolts mv: Int) -> Int {
+    static func voltageToPercentage(millivolts mv: Int) -> Int {
         let table: [(Int, Int)] = [
             (4186, 100), (4067, 90), (3989, 80), (3922, 70), (3859, 60),
             (3811, 50), (3778, 40), (3751, 30), (3717, 20), (3671, 10), (3500, 0)
@@ -228,15 +271,41 @@ public final class HIDPPBatteryReader {
         return 0
     }
 
+    /// Decodes an unsolicited HID++ 2.0 battery broadcast payload (`bytes.count >= 7`, `eventIdx == 0`).
+    static func decodeBatteryBroadcast(featureId: UInt16, bytes: [UInt8]) -> (Int, ChargingState)? {
+        guard bytes.count >= 7 else { return nil }
+        switch featureId {
+        case featureUnifiedBattery:
+            let soc = Int(bytes[4])
+            guard soc <= 100 else { return nil }
+            return (soc, parseUnifiedChargingStatus(bytes[6]))
+        case featureBatteryStatus:
+            let soc = Int(bytes[4])
+            guard soc <= 100 else { return nil }
+            return (soc, parseLegacyChargingStatus(bytes[6]))
+        case featureBatteryVoltage:
+            let mv = (Int(bytes[4]) << 8) | Int(bytes[5])
+            guard mv >= 2500 && mv <= 5000 else { return nil }
+            let flags = bytes[6]
+            let isCharging = (flags & 0x80) != 0
+            let isFull = (flags & 0xC0) == 0xC0
+            let charging: ChargingState = isFull ? .full : (isCharging ? .recharging : .discharging)
+            return (voltageToPercentage(millivolts: mv), charging)
+        default:
+            return nil
+        }
+    }
+
     // MARK: - Low-level HID++ Session
 
     private final class DeviceSession {
         private let device: IOHIDDevice
         private var reportBuffer = [UInt8](repeating: 0, count: 64)
         private var pendingResponse: [UInt8]?
+        private var expectedReportId: UInt8 = 0x11
         private var expectedDevIdx: UInt8 = 0
-        private var expectedFeatureIdx: UInt8 = 0
-        private var expectedFuncSw: UInt8 = 0
+        private var expectedSubOrFeature: UInt8 = 0
+        private var expectedAddressOrFuncSw: UInt8 = 0
 
         init(device: IOHIDDevice) {
             self.device = device
@@ -273,24 +342,66 @@ public final class HIDPPBatteryReader {
             guard reportId == 0x10 || reportId == 0x11 else { return }
             guard bytes[1] == expectedDevIdx else { return }
 
-            // Normal HID++ 2.0 response
-            if bytes[2] == expectedFeatureIdx && bytes[3] == expectedFuncSw {
+            // Normal HID++ 1.0 or 2.0 reply
+            if bytes[2] == expectedSubOrFeature && bytes[3] == expectedAddressOrFuncSw {
                 pendingResponse = bytes
                 CFRunLoopStop(CFRunLoopGetCurrent())
                 return
             }
             // HID++ 2.0 error (0xFF)
-            if bytes[2] == 0xFF && bytes[3] == expectedFeatureIdx && bytes[4] == expectedFuncSw {
+            if bytes[2] == 0xFF && bytes[3] == expectedSubOrFeature && bytes[4] == expectedAddressOrFuncSw {
                 pendingResponse = bytes
                 CFRunLoopStop(CFRunLoopGetCurrent())
                 return
             }
-            // HID++ 1.0 error (0x8F) — e.g. device offline / empty slot
-            if bytes[2] == 0x8F && bytes[3] == expectedFeatureIdx && bytes[4] == expectedFuncSw {
+            // HID++ 1.0 error (0x8F)
+            if bytes[2] == 0x8F && bytes[3] == expectedSubOrFeature && bytes[4] == expectedAddressOrFuncSw {
                 pendingResponse = bytes
                 CFRunLoopStop(CFRunLoopGetCurrent())
                 return
             }
+        }
+
+        /// Ensures HID++ 1.0 receiver register 0x00 (Enable Notifications) has Wireless Notifications bit (`p1 & 0x01`) set.
+        /// Uses safe read-modify-write and skips writing if already enabled.
+        func ensureWirelessNotificationsEnabled() {
+            guard let cur = requestShort(devIdx: 0xFF, subId: 0x81, address: 0x00, params: [0, 0, 0], timeout: 0.15),
+                  cur.count >= 7, cur[2] == 0x81, cur[3] == 0x00 else {
+                return
+            }
+            let p0 = cur[4]
+            let p1 = cur[5]
+            let p2 = cur[6]
+            if (p1 & 0x01) != 0 {
+                return // Already enabled
+            }
+            _ = requestShort(devIdx: 0xFF, subId: 0x80, address: 0x00, params: [p0, p1 | 0x01, p2], timeout: 0.15)
+        }
+
+        private func requestShort(devIdx: UInt8, subId: UInt8, address: UInt8, params: [UInt8], timeout: Double) -> [UInt8]? {
+            var packet = [UInt8](repeating: 0, count: 7)
+            packet[0] = 0x10 // Short HID++ 1.0 report
+            packet[1] = devIdx
+            packet[2] = subId
+            packet[3] = address
+            for (i, b) in params.prefix(3).enumerated() {
+                packet[4 + i] = b
+            }
+
+            pendingResponse = nil
+            expectedReportId = 0x10
+            expectedDevIdx = devIdx
+            expectedSubOrFeature = subId
+            expectedAddressOrFuncSw = address
+
+            let res = IOHIDDeviceSetReport(device, kIOHIDReportTypeOutput, CFIndex(0x10), packet, packet.count)
+            guard res == kIOReturnSuccess else { return nil }
+
+            let deadline = Date().addingTimeInterval(timeout)
+            while pendingResponse == nil && Date() < deadline {
+                CFRunLoopRunInMode(.defaultMode, 0.03, true)
+            }
+            return pendingResponse
         }
 
         func request(devIdx: UInt8, featureIdx: UInt8, function: UInt8, params: [UInt8] = [], timeout: Double = 0.20) -> [UInt8]? {
@@ -306,9 +417,10 @@ public final class HIDPPBatteryReader {
             }
 
             pendingResponse = nil
+            expectedReportId = 0x11
             expectedDevIdx = devIdx
-            expectedFeatureIdx = featureIdx
-            expectedFuncSw = funcSw
+            expectedSubOrFeature = featureIdx
+            expectedAddressOrFuncSw = funcSw
 
             let res = IOHIDDeviceSetReport(device, kIOHIDReportTypeOutput, CFIndex(0x11), packet, packet.count)
             guard res == kIOReturnSuccess else { return nil }
@@ -357,20 +469,47 @@ public final class HIDPPBatteryReader {
     }
 }
 
-/// Lightweight event-driven IOKit USB attach/detach & HID++ broadcast watcher (0% idle CPU).
+/// Hardware SSE-style event-stream adapter over IOKit HID++ (0% idle CPU).
+/// Listens for USB topology changes, receiver 0x41 wireless sleep/wake frames,
+/// and unsolicited HID++ 2.0 battery broadcasts (`swId == 0`) decoded directly with zero extra polling.
 public final class LogitechHardwareWatcher {
-    private var manager: IOHIDManager?
-    private let onHardwareEvent: () -> Void
-    private var debounceWorkItem: DispatchWorkItem?
-    private var inputBuffers: [IOHIDDevice: UnsafeMutablePointer<UInt8>] = [:]
-    private var suppressUntil: CFAbsoluteTime = 0
-    private var lastEventDispatchedAt: CFAbsoluteTime = 0
-
-    public init(onHardwareEvent: @escaping () -> Void) {
-        self.onHardwareEvent = onHardwareEvent
+    private struct ListenerContext {
+        weak var watcher: LogitechHardwareWatcher?
+        let productId: Int
+        let buffer: UnsafeMutablePointer<UInt8>
     }
 
-    /// Suppress passive HID++ callbacks briefly while our own poll is exchanging reports.
+    private struct FeatureKey: Hashable {
+        let productId: Int
+        let slot: UInt8
+    }
+
+    private var manager: IOHIDManager?
+    private let onEvent: (HardwareStreamEvent) -> Void
+    private var topologyDebounceItem: DispatchWorkItem?
+    private var activityDebounceItem: DispatchWorkItem?
+    private var listeners: [IOHIDDevice: UnsafeMutablePointer<ListenerContext>] = [:]
+    private var featureMap: [FeatureKey: (featureId: UInt16, featureIndex: UInt8)] = [:]
+    private var suppressUntil: CFAbsoluteTime = 0
+    private var lastActivityDispatchedAt: CFAbsoluteTime = 0
+
+    public init(onEvent: @escaping (HardwareStreamEvent) -> Void) {
+        self.onEvent = onEvent
+    }
+
+    /// Updates the known `(productId, slot) -> (featureId, featureIndex)` map so incoming
+    /// unsolicited battery broadcast frames can be parsed directly with zero outgoing USB traffic.
+    public func updateFeatureDescriptors(_ descriptors: [BatteryFeatureDescriptor]) {
+        DispatchQueue.main.async { [weak self] in
+            guard let self = self else { return }
+            for desc in descriptors {
+                let key = FeatureKey(productId: desc.productId, slot: desc.slot)
+                self.featureMap[key] = (desc.featureId, desc.featureIndex)
+            }
+        }
+    }
+
+    /// Briefly suppresses unsolicited activity callbacks while our own poll exchanges reports.
     public func suppressNotifications(for seconds: TimeInterval) {
         let target = CFAbsoluteTimeGetCurrent() + seconds
         DispatchQueue.main.async { [weak self] in
@@ -385,8 +524,8 @@ public final class LogitechHardwareWatcher {
         stop()
         let mgr = IOHIDManagerCreate(kCFAllocatorDefault, IOOptionBits(kIOHIDOptionsTypeNone))
         let matching: [String: Any] = [
-            kIOHIDVendorIDKey as String: 0x046D,
-            kIOHIDDeviceUsagePageKey as String: 0xFF00
+            kIOHIDVendorIDKey as String: HIDPPBatteryReader.logitechVendorID,
+            kIOHIDDeviceUsagePageKey as String: HIDPPBatteryReader.vendorUsagePage
         ]
         IOHIDManagerSetDeviceMatching(mgr, matching as CFDictionary)
 
@@ -395,14 +534,14 @@ public final class LogitechHardwareWatcher {
             guard let context = context else { return }
             let watcher = Unmanaged<LogitechHardwareWatcher>.fromOpaque(context).takeUnretainedValue()
             watcher.registerPassiveReportListener(for: device)
-            watcher.scheduleDebouncedEvent(delay: 0.8, bypassSuppression: true)
+            watcher.scheduleTopologyEvent(delay: 0.7)
         }, ctx)
 
         IOHIDManagerRegisterDeviceRemovalCallback(mgr, { context, _, _, device in
             guard let context = context else { return }
             let watcher = Unmanaged<LogitechHardwareWatcher>.fromOpaque(context).takeUnretainedValue()
             watcher.unregisterPassiveReportListener(for: device)
-            watcher.scheduleDebouncedEvent(delay: 0.5, bypassSuppression: true)
+            watcher.scheduleTopologyEvent(delay: 0.4)
         }, ctx)
 
         IOHIDManagerScheduleWithRunLoop(mgr, CFRunLoopGetMain(), CFRunLoopMode.defaultMode.rawValue)
@@ -411,12 +550,16 @@ public final class LogitechHardwareWatcher {
     }
 
     public func stop() {
-        debounceWorkItem?.cancel()
-        debounceWorkItem = nil
-        for (_, buf) in inputBuffers {
-            buf.deallocate()
+        topologyDebounceItem?.cancel()
+        topologyDebounceItem = nil
+        activityDebounceItem?.cancel()
+        activityDebounceItem = nil
+        for (_, ctxPtr) in listeners {
+            ctxPtr.pointee.buffer.deallocate()
+            ctxPtr.deinitialize(count: 1)
+            ctxPtr.deallocate()
         }
-        inputBuffers.removeAll()
+        listeners.removeAll()
         if let mgr = manager {
             IOHIDManagerUnscheduleFromRunLoop(mgr, CFRunLoopGetMain(), CFRunLoopMode.defaultMode.rawValue)
             IOHIDManagerClose(mgr, IOOptionBits(kIOHIDOptionsTypeNone))
@@ -427,56 +570,102 @@ public final class LogitechHardwareWatcher {
     private func registerPassiveReportListener(for device: IOHIDDevice) {
         let maxOut = (IOHIDDeviceGetProperty(device, kIOHIDMaxOutputReportSizeKey as CFString) as? Int) ?? 0
         guard maxOut >= 20 else { return }
-        guard inputBuffers[device] == nil else { return }
+        guard listeners[device] == nil else { return }
 
+        let pid = (IOHIDDeviceGetProperty(device, kIOHIDProductIDKey as CFString) as? Int) ?? 0
         let buf = UnsafeMutablePointer<UInt8>.allocate(capacity: 64)
         buf.initialize(repeating: 0, count: 64)
-        inputBuffers[device] = buf
 
-        let ctx = Unmanaged.passUnretained(self).toOpaque()
+        let ctxPtr = UnsafeMutablePointer<ListenerContext>.allocate(capacity: 1)
+        ctxPtr.initialize(to: ListenerContext(watcher: self, productId: pid, buffer: buf))
+        listeners[device] = ctxPtr
+
         IOHIDDeviceRegisterInputReportCallback(device, buf, 64, { context, _, _, _, _, report, len in
             guard let context = context, len >= 7 else { return }
-            let watcher = Unmanaged<LogitechHardwareWatcher>.fromOpaque(context).takeUnretainedValue()
-            let now = CFAbsoluteTimeGetCurrent()
-            guard now >= watcher.suppressUntil else { return }
-
-            let reportId = report[0]
-            let subIdOrFeature = report[2]
-            // Never react to HID++ 1.0 (0x8F) or HID++ 2.0 (0xFF) error frames or IRoot (0x00) replies
-            if subIdOrFeature == 0x8F || subIdOrFeature == 0xFF || subIdOrFeature == 0x00 {
-                return
-            }
-            // Receiver wireless link connect/disconnect event (HID++ 1.0 sub-ID 0x41)
-            let isLinkEvent = (reportId == 0x10 && subIdOrFeature == 0x41)
-            // Unsolicited HID++ 2.0 broadcast notification (swId == 0 in low nibble of byte 3)
-            let isUnsolicitedBroadcast = (reportId == 0x11 && (report[3] & 0x0F) == 0x00)
-
-            if isLinkEvent || isUnsolicitedBroadcast {
-                watcher.scheduleDebouncedEvent(delay: 0.6, bypassSuppression: false)
-            }
-        }, ctx)
+            let listenerCtx = context.assumingMemoryBound(to: ListenerContext.self).pointee
+            guard let watcher = listenerCtx.watcher else { return }
+            let bytes = Array(UnsafeBufferPointer(start: report, count: len))
+            watcher.handleIncomingReport(productId: listenerCtx.productId, bytes: bytes)
+        }, ctxPtr)
     }
 
     private func unregisterPassiveReportListener(for device: IOHIDDevice) {
-        if let buf = inputBuffers.removeValue(forKey: device) {
-            buf.deallocate()
+        if let ctxPtr = listeners.removeValue(forKey: device) {
+            ctxPtr.pointee.buffer.deallocate()
+            ctxPtr.deinitialize(count: 1)
+            ctxPtr.deallocate()
         }
     }
 
-    private func scheduleDebouncedEvent(delay: TimeInterval, bypassSuppression: Bool) {
+    private func handleIncomingReport(productId: Int, bytes: [UInt8]) {
+        guard bytes.count >= 7 else { return }
+        let reportId = bytes[0]
+        guard reportId == 0x10 || reportId == 0x11 else { return }
+
+        let slot = bytes[1]
+        let subIdOrFeature = bytes[2]
+
+        // 1. HID++ 1.0 Device Connection Event (0x41): receiver pushes wireless link sleep/wake!
+        //    Bit 6 (0x40) of byte 4 == 1 means link disconnected (sleeping); 0 means connected (awake).
+        if reportId == 0x10 && subIdOrFeature == 0x41 && slot >= 1 && slot <= 6 {
+            let linkNotEstablished = (bytes[4] & 0x40) != 0
+            DispatchQueue.main.async { [weak self] in
+                self?.onEvent(.wirelessLinkChanged(productId: productId, slot: slot, isConnected: !linkNotEstablished))
+            }
+            return
+        }
+
+        // Ignore HID++ 1.0/2.0 error frames, IRoot replies, and register read/write replies
+        if subIdOrFeature == 0x8F || subIdOrFeature == 0xFF || subIdOrFeature == 0x00 ||
+            (reportId == 0x10 && (subIdOrFeature == 0x80 || subIdOrFeature == 0x81)) {
+            return
+        }
+
+        // 2. Unsolicited HID++ 2.0 broadcast (`swId == 0` in low nibble of byte 3)
+        let swId = bytes[3] & 0x0F
+        let eventIdx = (bytes[3] >> 4) & 0x0F
+        guard swId == 0x00 else { return }
+
+        let key = FeatureKey(productId: productId, slot: slot)
+        if eventIdx == 0x00,
+           let known = featureMap[key],
+           known.featureIndex == subIdOrFeature,
+           let (percentage, charging) = HIDPPBatteryReader.decodeBatteryBroadcast(featureId: known.featureId, bytes: bytes) {
+            // Pure hardware SSE push — deliver decoded battery directly with ZERO outgoing USB traffic!
+            DispatchQueue.main.async { [weak self] in
+                self?.onEvent(.batteryBroadcast(productId: productId, slot: slot, percentage: percentage, chargingState: charging))
+            }
+            return
+        }
+
+        // Other unsolicited HID++ broadcast (ignore during our own poll window + cooldown)
+        let now = CFAbsoluteTimeGetCurrent()
+        guard now >= suppressUntil, (now - lastActivityDispatchedAt) >= 8.0 else { return }
+        scheduleActivityEvent(delay: 0.6)
+    }
+
+    private func scheduleTopologyEvent(delay: TimeInterval) {
         DispatchQueue.main.async { [weak self] in
             guard let self = self else { return }
-            let now = CFAbsoluteTimeGetCurrent()
-            if !bypassSuppression && (now - self.lastEventDispatchedAt) < 5.0 {
-                return
+            self.topologyDebounceItem?.cancel()
+            let item = DispatchWorkItem { [weak self] in
+                self?.onEvent(.topologyChanged)
             }
-            self.debounceWorkItem?.cancel()
+            self.topologyDebounceItem = item
+            DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: item)
+        }
+    }
+
+    private func scheduleActivityEvent(delay: TimeInterval) {
+        DispatchQueue.main.async { [weak self] in
+            guard let self = self else { return }
+            self.activityDebounceItem?.cancel()
             let item = DispatchWorkItem { [weak self] in
                 guard let self = self else { return }
-                self.lastEventDispatchedAt = CFAbsoluteTimeGetCurrent()
-                self.onHardwareEvent()
+                self.lastActivityDispatchedAt = CFAbsoluteTimeGetCurrent()
+                self.onEvent(.unsolicitedActivity)
             }
-            self.debounceWorkItem = item
+            self.activityDebounceItem = item
             DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: item)
         }
     }
