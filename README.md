@@ -120,7 +120,7 @@ cd LogiBattery
 2. 搜索 **`LogiBattery`** 或 **`鼠标电量`**
 3. 选择 **小号（1×1）** 或 **中号（2×1）** 拖入即可
 
-> **小提示**：点击菜单栏的鼠标图标 → **低电量提醒 → 发送测试提醒**，可提前触发一次 macOS 通知授权弹窗，确保低电量时能正常弹出系统横幅。
+> **小提示**：点击菜单栏的鼠标图标 → **低电量提醒 → 发送测试提醒**，即可在屏幕右上角预览原生毛玻璃低电量提醒横幅（本地 ad-hoc 签名无需额外系统通知权限即可弹窗，不抢占输入焦点）。
 
 ---
 
@@ -132,7 +132,8 @@ LogiBattery/
 │   ├── BatteryModels.swift        # 共享数据模型、JSON 状态存储与 Darwin 跨进程刷新信号
 │   └── HIDPPBatteryReader.swift   # 纯 Swift IOKit HID++ 2.0 协议读写 & 硬件事件监听
 ├── App/
-│   ├── LogiBatteryApp.swift       # 纯 AppKit 菜单栏主程序、低电量通知、开机自启
+│   ├── LogiBatteryApp.swift       # 纯 AppKit 菜单栏主程序、低电量提醒、开机自启
+│   ├── BatteryBanner.swift        # 原生毛玻璃右上角悬浮横幅提醒（ad-hoc 本地签名免权限回退）
 │   ├── AppIcon.icns               # 原生图标
 │   ├── Info.plist                 # LSUIElement 后台菜单栏配置
 │   └── LogiBattery.entitlements

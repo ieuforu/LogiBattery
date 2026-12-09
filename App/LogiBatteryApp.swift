@@ -551,7 +551,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCent
         notifiedLowBatteryCycle = true
         postNotification(
             title: "\(dev.shortName) 电量低",
-            body: "当前剩余电量 \(dev.percentage)%，请记得及时充电。"
+            body: "当前剩余电量 \(dev.percentage)%，请记得及时充电。",
+            percentage: dev.percentage,
+            isLow: true
         )
     }
 
@@ -559,19 +561,35 @@ final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCent
         let dev = currentSnapshot.primaryDevice
         let name = dev?.shortName ?? "PRO X SUPERLIGHT 2 SE"
         let pct = dev?.percentage ?? 92
+        let thresholdText = lowBatteryThreshold > 0 ? "≤ \(lowBatteryThreshold)%" : "当前已关闭"
         postNotification(
             title: "\(name) 电量提醒测试",
-            body: "当前鼠标电量 \(pct)%，低电量提醒（≤ \(lowBatteryThreshold)%）已正常工作。"
+            body: "当前鼠标电量 \(pct)%，低电量提醒（\(thresholdText)）已正常工作。",
+            percentage: pct,
+            isLow: lowBatteryThreshold > 0 && pct <= lowBatteryThreshold
         )
     }
 
-    private func postNotification(title: String, body: String) {
-        let content = UNMutableNotificationContent()
-        content.title = title
-        content.body = body
-        content.sound = .default
-        let req = UNNotificationRequest(identifier: UUID().uuidString, content: content, trigger: nil)
-        UNUserNotificationCenter.current().add(req) { _ in }
+    private func postNotification(title: String, body: String, percentage: Int, isLow: Bool) {
+        let center = UNUserNotificationCenter.current()
+        center.getNotificationSettings { settings in
+            if settings.authorizationStatus == .authorized {
+                let content = UNMutableNotificationContent()
+                content.title = title
+                content.body = body
+                content.sound = .default
+                let req = UNNotificationRequest(identifier: UUID().uuidString, content: content, trigger: nil)
+                center.add(req) { error in
+                    if error != nil {
+                        BatteryBannerController.shared.show(title: title, body: body, percentage: percentage, isLow: isLow)
+                    }
+                }
+            } else {
+                // Local ad-hoc signed builds cannot register with usernotificationsd (UNErrorDomain Code=1);
+                // seamlessly fall back to our native non-activating frosted-glass top-right HUD banner.
+                BatteryBannerController.shared.show(title: title, body: body, percentage: percentage, isLow: isLow)
+            }
+        }
     }
 
     func userNotificationCenter(
