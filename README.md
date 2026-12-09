@@ -1,0 +1,158 @@
+<div align="center">
+
+# LogiBattery
+
+**极简、零 Electron 的 macOS 原生罗技无线鼠标电量菜单栏 & 通知中心小组件**
+
+[![macOS](https://img.shields.io/badge/macOS-14.0%2B-000000?logo=apple&logoColor=white)](https://www.apple.com/macos/)
+[![Swift](https://img.shields.io/badge/Swift-IOKit%20%2B%20SwiftUI%20%2B%20WidgetKit-F05138?logo=swift&logoColor=white)](https://swift.org/)
+[![Size](https://img.shields.io/badge/App%20Size-~1.0%20MB-34C759)](#实测性能与占用)
+[![License](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
+
+告别几百 MB 内存占用的官方 Electron 驱动，用纯原生 Swift + `IOKit` 直连罗技 Lightspeed / Bolt / Unifying 接收器（HID++ 2.0），在 **macOS 菜单栏** 和 **通知中心 / 桌面小组件** 中清晰显示鼠标电量、充电状态与低电量提醒。
+
+</div>
+
+---
+
+## 预览效果
+
+### 通知中心 / 桌面小组件（2×1）与菜单栏实拍
+
+<table>
+  <tr>
+    <td align="center" width="54%">
+      <img src="assets/preview-widget-medium.png" alt="macOS Notification Center Medium Widget" width="100%" />
+      <br />
+      <sub>通知中心 2×1 原生毛玻璃小组件（点击卡片即可立即刷新）</sub>
+    </td>
+    <td align="center" width="46%">
+      <img src="assets/preview-menubar.jpg" alt="macOS Menu Bar and Dropdown Menu" width="100%" />
+      <br />
+      <sub>顶部菜单栏实时图标 + 快捷设置菜单</sub>
+    </td>
+  </tr>
+</table>
+
+### 1×1 小号小组件动态状态
+
+复刻 macOS 自带「电池」小组件圆环设计语言，自动根据鼠标状态切换视觉样式：
+
+<p align="center">
+  <img src="assets/preview-widget-states.png" alt="1x1 Small Widget States" width="100%" />
+</p>
+
+---
+
+## 核心特性
+
+- **纯原生、极致轻量**：纯 Swift（`IOKit` + `AppKit` + `SwiftUI` + `WidgetKit`），无 Electron、无 WebView、无第三方依赖。
+- **零「输入监控」权限**：仅访问罗技私有厂商通道（`UsagePage 0xFF00`），不读取键盘/鼠标输入事件，无需授权「输入监控」。
+- **事件驱动、不空转轮询**：监听 USB 插拔、无线链路唤醒与 HID++ 主动广播事件，配合 5 分钟保底刷新与系统唤醒刷新，空闲 CPU 占用 **`0.0%`**。
+- **动态图标状态**：
+  - 正常无线使用：绿色电量圆环 + 实心鼠标图标；
+  - 插线充电中：绿色闪电图标 + 圆环顶部 12 点钟闪电缺口；
+  - 低电量警示：低于阈值自动切为橙色（≤20%）/ 红色（≤10%）；
+  - 鼠标休眠：自动保留上次电量缓存并切为空心鼠标提示「休眠中」，不闪白、不显示 `--%`。
+- **低电量系统通知**：支持自定义阈值（20% / 15% / 10% / 关闭），每个放电周期仅提醒一次不打扰，支持一键测试通知。
+- **点击小组件即可刷新**：基于 `AppIntents` + Darwin 跨进程通知，点击通知中心 / 桌面小组件即可立刻刷新电量，不弹出多余主窗口。
+- **开箱即用细节**：无 Dock 图标（`LSUIElement`）、菜单栏可切「图标 + 百分比 / 仅图标」、一键开关开机自启动。
+
+---
+
+## 实测性能与占用
+
+在 Apple Silicon Mac + **Logitech PRO X SUPERLIGHT 2 SE**（Lightspeed `0x046d:0xc547`）上实测：
+
+| 指标 | 实测数据 |
+| :--- | :--- |
+| 应用总体积（主程序 + 小组件 + 图标） | **~1.0 MB**（原生单架构） |
+| 物理内存占用（`footprint`） | **~13 MB** |
+| 空闲 CPU 占用 | **0.0%** |
+| 单次 HID++ 电量读取耗时 | **~58 ms** |
+| 第三方依赖 / Electron | **0** |
+
+---
+
+## 支持设备与协议
+
+底层直接实现罗技 **HID++ 2.0** 协议，支持以下连接方式与电量特性：
+
+- **无线接收器**：
+  - **Lightspeed**：`0xC547`、`0xC539`、`0xC53F`、`0xC541`、`0xC545`、`0xC54D`（已实测 **PRO X SUPERLIGHT 2 SE**）
+  - **Logi Bolt**：`0xC548`
+  - **Unifying / Nano**：`0xC52B`、`0xC52F`、`0xC532`、`0xC534`
+- **USB 有线直连**：鼠标插上 USB-C 充电线时自动读取有线设备（如 `0xC09B`）并去重合并，即时切换为充电状态。
+- **HID++ 2.0 电量 Feature 自动回退**：
+  1. `0x1004` — Unified Battery（新一代 G 系列 / MX 系列精确百分比与充电状态）
+  2. `0x1000` — Battery Status（经典 HID++ 2.0 百分比与状态）
+  3. `0x1001` — Battery Voltage（旧款电压上报设备自动按锂电放电曲线换算百分比）
+
+---
+
+## 快速安装（本地编译）
+
+### 环境要求
+- macOS 14.0+（已在 macOS 27 / Apple Silicon 上完整验证）
+- Xcode（含 `xcodebuild`）
+
+### 一键编译安装
+
+```bash
+git clone https://github.com/ieuforu/LogiBattery.git
+cd LogiBattery
+./scripts/build-and-install.sh
+```
+
+脚本会自动完成：
+1. Release 模式原生编译 `LogiBattery.app` 及内嵌 `LogiBatteryWidget.appex`
+2. 安装至 `/Applications/LogiBattery.app`
+3. 向 macOS LaunchServices 与 `pluginkit` 注册小组件扩展
+4. 自动启动菜单栏应用
+
+### 添加通知中心 / 桌面小组件
+
+1. 打开 macOS 右侧**通知中心**（或右键桌面空白处）→ 点击 **Edit Widgets（编辑小组件）**
+2. 搜索 **`LogiBattery`** 或 **`鼠标电量`**
+3. 选择 **小号（1×1）** 或 **中号（2×1）** 拖入即可
+
+> **小提示**：点击菜单栏的鼠标图标 → **低电量提醒 → 发送测试提醒**，可提前触发一次 macOS 通知授权弹窗，确保低电量时能正常弹出系统横幅。
+
+---
+
+## 项目结构
+
+```text
+LogiBattery/
+├── Shared/
+│   ├── BatteryModels.swift        # 共享数据模型、JSON 状态存储与 Darwin 跨进程刷新信号
+│   └── HIDPPBatteryReader.swift   # 纯 Swift IOKit HID++ 2.0 协议读写 & 硬件事件监听
+├── App/
+│   ├── LogiBatteryApp.swift       # 纯 AppKit 菜单栏主程序、低电量通知、开机自启
+│   ├── AppIcon.icns               # 原生图标
+│   ├── Info.plist                 # LSUIElement 后台菜单栏配置
+│   └── LogiBattery.entitlements
+├── Widget/
+│   ├── LogiBatteryWidget.swift    # SwiftUI WidgetKit 1×1 / 2×1 小组件 + AppIntent 点击刷新
+│   ├── Info.plist
+│   └── LogiBatteryWidget.entitlements
+├── scripts/
+│   └── build-and-install.sh       # 一键编译、安装、注册小组件脚本
+└── assets/                        # README 预览截图
+```
+
+---
+
+## 常见问题
+
+**Q：为什么不直接把鼠标电量放进苹果自带的「电池」小组件里？**  
+macOS 自带的「电池」小组件只读取系统电源、Apple 生态设备（AirPods、妙控键盘等）及标准蓝牙 GATT 电量服务，没有开放第三方写入接口；而罗技 2.4GHz Lightspeed 接收器通过私有 HID++ 协议通信，因此独立原生 WidgetKit 小组件是无需关闭 SIP、最干净稳定的方案。
+
+**Q：本地自签名需要付费 Apple 开发者账号吗？**  
+不需要。默认使用本地 ad-hoc 签名（`Sign to Run Locally`）即可在自己电脑上运行菜单栏与 WidgetKit 小组件；如需跨设备分发，可在 `LogiBattery.xcodeproj` 中切换自己的签名证书。
+
+---
+
+## License
+
+[MIT](LICENSE)

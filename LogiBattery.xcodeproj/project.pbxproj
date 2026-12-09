@@ -1,0 +1,306 @@
+// !$*UTF8*$!
+{
+	archiveVersion = 1;
+	classes = {
+	};
+	objectVersion = 56;
+	objects = {
+
+/* Begin PBXBuildFile section */
+		AA0100010000000000000001 /* LogiBatteryApp.swift in Sources */ = {isa = PBXBuildFile; fileRef = AA0200010000000000000001 /* LogiBatteryApp.swift */; };
+		AA0100020000000000000001 /* BatteryModels.swift in Sources */ = {isa = PBXBuildFile; fileRef = AA0200020000000000000001 /* BatteryModels.swift */; };
+		AA0100030000000000000001 /* HIDPPBatteryReader.swift in Sources */ = {isa = PBXBuildFile; fileRef = AA0200030000000000000001 /* HIDPPBatteryReader.swift */; };
+		AA0100040000000000000001 /* AppIcon.icns in Resources */ = {isa = PBXBuildFile; fileRef = AA0200040000000000000001 /* AppIcon.icns */; };
+		AA0100050000000000000001 /* LogiBatteryWidget.appex in Embed Foundation Extensions */ = {isa = PBXBuildFile; fileRef = AA0200090000000000000001 /* LogiBatteryWidget.appex */; settings = {ATTRIBUTES = (RemoveHeadersOnCopy, ); }; };
+		AA0100060000000000000001 /* LogiBatteryWidget.swift in Sources */ = {isa = PBXBuildFile; fileRef = AA0200050000000000000001 /* LogiBatteryWidget.swift */; };
+		AA0100070000000000000001 /* BatteryModels.swift in Sources */ = {isa = PBXBuildFile; fileRef = AA0200020000000000000001 /* BatteryModels.swift */; };
+/* End PBXBuildFile section */
+
+/* Begin PBXContainerItemProxy section */
+		AA0300010000000000000001 /* PBXContainerItemProxy */ = {
+			isa = PBXContainerItemProxy;
+			containerPortal = AA0900010000000000000001 /* Project object */;
+			proxyType = 1;
+			remoteGlobalIDString = AA0800020000000000000001;
+			remoteInfo = LogiBatteryWidget;
+		};
+/* End PBXContainerItemProxy section */
+
+/* Begin PBXCopyFilesBuildPhase section */
+		AA0400010000000000000001 /* Embed Foundation Extensions */ = {
+			isa = PBXCopyFilesBuildPhase;
+			buildActionMask = 2147483647;
+			dstPath = "";
+			dstSubfolderSpec = 13;
+			files = (
+				AA0100050000000000000001 /* LogiBatteryWidget.appex in Embed Foundation Extensions */,
+			);
+			name = "Embed Foundation Extensions";
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+/* End PBXCopyFilesBuildPhase section */
+
+/* Begin PBXFileReference section */
+		AA0200010000000000000001 /* LogiBatteryApp.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = App/LogiBatteryApp.swift; sourceTree = "<group>"; };
+		AA0200020000000000000001 /* BatteryModels.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Shared/BatteryModels.swift; sourceTree = "<group>"; };
+		AA0200030000000000000001 /* HIDPPBatteryReader.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Shared/HIDPPBatteryReader.swift; sourceTree = "<group>"; };
+		AA0200040000000000000001 /* AppIcon.icns */ = {isa = PBXFileReference; lastKnownFileType = image.icns; path = App/AppIcon.icns; sourceTree = "<group>"; };
+		AA0200050000000000000001 /* LogiBatteryWidget.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Widget/LogiBatteryWidget.swift; sourceTree = "<group>"; };
+		AA0200060000000000000001 /* Info.plist */ = {isa = PBXFileReference; lastKnownFileType = text.plist.xml; path = App/Info.plist; sourceTree = "<group>"; };
+		AA0200070000000000000001 /* Info.plist */ = {isa = PBXFileReference; lastKnownFileType = text.plist.xml; path = Widget/Info.plist; sourceTree = "<group>"; };
+		AA0200080000000000000001 /* LogiBattery.app */ = {isa = PBXFileReference; explicitFileType = wrapper.application; includeInIndex = 0; path = LogiBattery.app; sourceTree = BUILT_PRODUCTS_DIR; };
+		AA0200090000000000000001 /* LogiBatteryWidget.appex */ = {isa = PBXFileReference; explicitFileType = "wrapper.app-extension"; includeInIndex = 0; path = LogiBatteryWidget.appex; sourceTree = BUILT_PRODUCTS_DIR; };
+		AA02000A0000000000000001 /* LogiBattery.entitlements */ = {isa = PBXFileReference; lastKnownFileType = text.plist.entitlements; path = App/LogiBattery.entitlements; sourceTree = "<group>"; };
+		AA02000B0000000000000001 /* LogiBatteryWidget.entitlements */ = {isa = PBXFileReference; lastKnownFileType = text.plist.entitlements; path = Widget/LogiBatteryWidget.entitlements; sourceTree = "<group>"; };
+/* End PBXFileReference section */
+
+/* Begin PBXFrameworksBuildPhase section */
+		AA0500010000000000000001 /* Frameworks */ = {
+			isa = PBXFrameworksBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+		AA0500020000000000000001 /* Frameworks */ = {
+			isa = PBXFrameworksBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+/* End PBXFrameworksBuildPhase section */
+
+/* Begin PBXGroup section */
+		AA0600010000000000000001 = {
+			isa = PBXGroup;
+			children = (
+				AA0200010000000000000001 /* LogiBatteryApp.swift */,
+				AA0200020000000000000001 /* BatteryModels.swift */,
+				AA0200030000000000000001 /* HIDPPBatteryReader.swift */,
+				AA0200040000000000000001 /* AppIcon.icns */,
+				AA0200050000000000000001 /* LogiBatteryWidget.swift */,
+				AA0200060000000000000001 /* Info.plist */,
+				AA0200070000000000000001 /* Info.plist */,
+				AA02000A0000000000000001 /* LogiBattery.entitlements */,
+				AA02000B0000000000000001 /* LogiBatteryWidget.entitlements */,
+				AA0600020000000000000001 /* Products */,
+			);
+			sourceTree = "<group>";
+		};
+		AA0600020000000000000001 /* Products */ = {
+			isa = PBXGroup;
+			children = (
+				AA0200080000000000000001 /* LogiBattery.app */,
+				AA0200090000000000000001 /* LogiBatteryWidget.appex */,
+			);
+			name = Products;
+			sourceTree = "<group>";
+		};
+/* End PBXGroup section */
+
+/* Begin PBXNativeTarget section */
+		AA0800010000000000000001 /* LogiBattery */ = {
+			isa = PBXNativeTarget;
+			buildConfigurationList = AA0B00020000000000000001 /* Build configuration list for PBXNativeTarget "LogiBattery" */;
+			buildPhases = (
+				AA0700010000000000000001 /* Sources */,
+				AA0500010000000000000001 /* Frameworks */,
+				AA0A00010000000000000001 /* Resources */,
+				AA0400010000000000000001 /* Embed Foundation Extensions */,
+			);
+			buildRules = (
+			);
+			dependencies = (
+				AA0C00010000000000000001 /* PBXTargetDependency */,
+			);
+			name = LogiBattery;
+			productName = LogiBattery;
+			productReference = AA0200080000000000000001 /* LogiBattery.app */;
+			productType = "com.apple.product-type.application";
+		};
+		AA0800020000000000000001 /* LogiBatteryWidget */ = {
+			isa = PBXNativeTarget;
+			buildConfigurationList = AA0B00030000000000000001 /* Build configuration list for PBXNativeTarget "LogiBatteryWidget" */;
+			buildPhases = (
+				AA0700020000000000000001 /* Sources */,
+				AA0500020000000000000001 /* Frameworks */,
+			);
+			buildRules = (
+			);
+			dependencies = (
+			);
+			name = LogiBatteryWidget;
+			productName = LogiBatteryWidget;
+			productReference = AA0200090000000000000001 /* LogiBatteryWidget.appex */;
+			productType = "com.apple.product-type.app-extension";
+		};
+/* End PBXNativeTarget section */
+
+/* Begin PBXProject section */
+		AA0900010000000000000001 /* Project object */ = {
+			isa = PBXProject;
+			attributes = {
+				BuildIndependentTargetsInParallel = 1;
+				LastSwiftUpdateCheck = 1600;
+				LastUpgradeCheck = 1600;
+			};
+			buildConfigurationList = AA0B00010000000000000001 /* Build configuration list for PBXProject "LogiBattery" */;
+			compatibilityVersion = "Xcode 14.0";
+			developmentRegion = zh-Hans;
+			hasScannedForEncodings = 0;
+			knownRegions = (
+				zh-Hans,
+				en,
+			);
+			mainGroup = AA0600010000000000000001;
+			productRefGroup = AA0600020000000000000001 /* Products */;
+			projectDirPath = "";
+			projectRoot = "";
+			targets = (
+				AA0800010000000000000001 /* LogiBattery */,
+				AA0800020000000000000001 /* LogiBatteryWidget */,
+			);
+		};
+/* End PBXProject section */
+
+/* Begin PBXResourcesBuildPhase section */
+		AA0A00010000000000000001 /* Resources */ = {
+			isa = PBXResourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				AA0100040000000000000001 /* AppIcon.icns in Resources */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+/* End PBXResourcesBuildPhase section */
+
+/* Begin PBXSourcesBuildPhase section */
+		AA0700010000000000000001 /* Sources */ = {
+			isa = PBXSourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				AA0100010000000000000001 /* LogiBatteryApp.swift in Sources */,
+				AA0100020000000000000001 /* BatteryModels.swift in Sources */,
+				AA0100030000000000000001 /* HIDPPBatteryReader.swift in Sources */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+		AA0700020000000000000001 /* Sources */ = {
+			isa = PBXSourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				AA0100060000000000000001 /* LogiBatteryWidget.swift in Sources */,
+				AA0100070000000000000001 /* BatteryModels.swift in Sources */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+/* End PBXSourcesBuildPhase section */
+
+/* Begin PBXTargetDependency section */
+		AA0C00010000000000000001 /* PBXTargetDependency */ = {
+			isa = PBXTargetDependency;
+			target = AA0800020000000000000001 /* LogiBatteryWidget */;
+			targetProxy = AA0300010000000000000001 /* PBXContainerItemProxy */;
+		};
+/* End PBXTargetDependency section */
+
+/* Begin XCBuildConfiguration section */
+		AA0D00010000000000000001 /* Release */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				ALWAYS_SEARCH_USER_PATHS = NO;
+				CLANG_ENABLE_MODULES = YES;
+				CODE_SIGN_IDENTITY = "-";
+				CODE_SIGN_STYLE = Manual;
+				DEAD_CODE_STRIPPING = YES;
+				MACOSX_DEPLOYMENT_TARGET = 14.0;
+				SDKROOT = macosx;
+				SWIFT_OPTIMIZATION_LEVEL = "-O";
+				SWIFT_VERSION = 5.0;
+			};
+			name = Release;
+		};
+		AA0D00020000000000000001 /* Release */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				CODE_SIGN_ENTITLEMENTS = App/LogiBattery.entitlements;
+				CODE_SIGN_IDENTITY = "-";
+				COMBINE_HIDPI_IMAGES = YES;
+				INFOPLIST_FILE = App/Info.plist;
+				LD_RUNPATH_SEARCH_PATHS = (
+					"$(inherited)",
+					"@executable_path/../Frameworks",
+				);
+				OTHER_LDFLAGS = (
+					"-framework",
+					IOKit,
+					"-framework",
+					AppKit,
+					"-framework",
+					UserNotifications,
+					"-framework",
+					WidgetKit,
+				);
+				PRODUCT_BUNDLE_IDENTIFIER = local.logibattery.app;
+				PRODUCT_NAME = LogiBattery;
+			};
+			name = Release;
+		};
+		AA0D00030000000000000001 /* Release */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				APPLICATION_EXTENSION_API_ONLY = YES;
+				CODE_SIGN_ENTITLEMENTS = Widget/LogiBatteryWidget.entitlements;
+				CODE_SIGN_IDENTITY = "-";
+				INFOPLIST_FILE = Widget/Info.plist;
+				LD_RUNPATH_SEARCH_PATHS = (
+					"$(inherited)",
+					"@executable_path/../Frameworks",
+					"@executable_path/../../../../Frameworks",
+				);
+				OTHER_LDFLAGS = (
+					"-framework",
+					SwiftUI,
+					"-framework",
+					WidgetKit,
+					"-framework",
+					AppIntents,
+				);
+				PRODUCT_BUNDLE_IDENTIFIER = local.logibattery.app.widget;
+				PRODUCT_NAME = LogiBatteryWidget;
+				SKIP_INSTALL = YES;
+			};
+			name = Release;
+		};
+/* End XCBuildConfiguration section */
+
+/* Begin XCConfigurationList section */
+		AA0B00010000000000000001 /* Build configuration list for PBXProject "LogiBattery" */ = {
+			isa = XCConfigurationList;
+			buildConfigurations = (
+				AA0D00010000000000000001 /* Release */,
+			);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Release;
+		};
+		AA0B00020000000000000001 /* Build configuration list for PBXNativeTarget "LogiBattery" */ = {
+			isa = XCConfigurationList;
+			buildConfigurations = (
+				AA0D00020000000000000001 /* Release */,
+			);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Release;
+		};
+		AA0B00030000000000000001 /* Build configuration list for PBXNativeTarget "LogiBatteryWidget" */ = {
+			isa = XCConfigurationList;
+			buildConfigurations = (
+				AA0D00030000000000000001 /* Release */,
+			);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Release;
+		};
+/* End XCConfigurationList section */
+	};
+	rootObject = AA0900010000000000000001 /* Project object */;
+}

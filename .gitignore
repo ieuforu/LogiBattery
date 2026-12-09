@@ -1,0 +1,14 @@
+# Build artifacts
+build/
+DerivedData/
+*.xcresult
+*.dSYM
+
+# Xcode user state
+*.xcuserstate
+xcuserdata/
+*.moved-aside
+
+# macOS metadata
+.DS_Store
+._*
