@@ -22,7 +22,7 @@ final class LogiBatteryAppMain {
     }
 }
 
-final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCenterDelegate {
+final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCenterDelegate, NSMenuDelegate {
     private enum HeartbeatMode: Equatable {
         case off(reason: String)
         case charging        // 60s fallback while plugged in & charging
@@ -61,6 +61,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCent
     private var heartbeatTimer: Timer?
     private var currentHeartbeatMode: HeartbeatMode = .off(reason: "init")
     private var instanceLockFD: Int32 = -1
+
+    // Zero-permission sleep wake detection (active ONLY while >=1 wireless device is sleeping)
+    private var sleepMouseEventMonitor: Any?
+    private var sleepKeyboardCheckTimer: Timer?
+    private var sleepBaselineEnqueueCount: UInt64 = 0
+    private var sleepWatchedProductIds: Set<Int> = []
+    private var lastSleepInputCheckAt: CFAbsoluteTime = 0
+    private var sleepWakeProbeInFlight = false
+    private var sleepWakeCooldownUntil: CFAbsoluteTime = 0
+    private var sleepWakeRetryStep: Int = 0
 
     private var currentSnapshot: BatterySnapshot = SharedBatteryStore.load()
         ?? BatterySnapshot(devices: [], receiverConnected: false, lastPollAt: .distantPast)
@@ -144,6 +154,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCent
     func applicationWillTerminate(_ notification: Notification) {
         hidController?.stop()
         heartbeatTimer?.invalidate()
+        teardownSleepWakeMonitor()
         CFNotificationCenterRemoveEveryObserver(
             CFNotificationCenterGetDarwinNotifyCenter(),
             Unmanaged.passUnretained(self).toOpaque()
@@ -182,6 +193,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCent
 
         let menu = NSMenu()
         menu.autoenablesItems = false
+        menu.delegate = self
 
         menu.addItem(.separator())
 
@@ -369,6 +381,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCent
             return false
         }()
 
+        let wasInputWakeProbe = sleepWakeProbeInFlight
+        sleepWakeProbeInFlight = false
+
         currentSnapshot = newSnapshot
         lastSyncLabel = syncLabel
 
@@ -379,6 +394,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCent
 
         updateStatusItemAppearance()
         rescheduleAdaptiveHeartbeat(for: newSnapshot)
+        rescheduleSleepWakeMonitor(for: newSnapshot, afterInputWakeProbe: wasInputWakeProbe)
         updateDynamicDeviceMenuItems()
         evaluateBatteryNotifications(for: newSnapshot)
     }
@@ -410,6 +426,96 @@ final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCent
         }
         timer.tolerance = interval >= 600 ? 60 : 5
         heartbeatTimer = timer
+    }
+
+    // MARK: - Zero-Permission Sleep Wake Monitor (0 USB Packets While Asleep)
+
+    private func rescheduleSleepWakeMonitor(for snapshot: BatterySnapshot, afterInputWakeProbe: Bool) {
+        let sleepingWireless = snapshot.devices.filter { $0.isSleeping && !$0.isWired }
+        guard snapshot.receiverConnected, !sleepingWireless.isEmpty else {
+            teardownSleepWakeMonitor()
+            sleepWatchedProductIds.removeAll()
+            sleepWakeCooldownUntil = 0
+            sleepWakeRetryStep = 0
+            return
+        }
+
+        if afterInputWakeProbe {
+            let backoffs: [TimeInterval] = [2.0, 10.0, 30.0]
+            let delay = backoffs[min(sleepWakeRetryStep, backoffs.count - 1)]
+            sleepWakeRetryStep += 1
+            sleepWakeCooldownUntil = CFAbsoluteTimeGetCurrent() + delay
+        } else {
+            sleepWakeRetryStep = 0
+        }
+
+        let pids = Set(sleepingWireless.map(\.productId))
+        if pids != sleepWatchedProductIds || sleepMouseEventMonitor == nil || afterInputWakeProbe {
+            sleepWatchedProductIds = pids
+            sleepBaselineEnqueueCount = HIDPPController.readLogitechHIDEnqueueCount(forProductIds: pids)
+        }
+
+        if sleepMouseEventMonitor == nil {
+            sleepMouseEventMonitor = NSEvent.addGlobalMonitorForEvents(
+                matching: [.mouseMoved, .leftMouseDown, .rightMouseDown, .otherMouseDown, .scrollWheel]
+            ) { [weak self] _ in
+                self?.handlePotentialSleepWakeActivity()
+            }
+        }
+
+        let hasSleepingKeyboard = sleepingWireless.contains(where: { $0.deviceKind == .keyboard })
+        if hasSleepingKeyboard {
+            if sleepKeyboardCheckTimer == nil {
+                let timer = Timer.scheduledTimer(withTimeInterval: 5.0, repeats: true) { [weak self] _ in
+                    self?.handlePotentialSleepWakeActivity()
+                }
+                timer.tolerance = 1.0
+                sleepKeyboardCheckTimer = timer
+            }
+        } else {
+            sleepKeyboardCheckTimer?.invalidate()
+            sleepKeyboardCheckTimer = nil
+        }
+    }
+
+    private func teardownSleepWakeMonitor() {
+        if let monitor = sleepMouseEventMonitor {
+            NSEvent.removeMonitor(monitor)
+            sleepMouseEventMonitor = nil
+        }
+        sleepKeyboardCheckTimer?.invalidate()
+        sleepKeyboardCheckTimer = nil
+    }
+
+    private func handlePotentialSleepWakeActivity() {
+        guard !sleepWakeProbeInFlight, !sleepWatchedProductIds.isEmpty else { return }
+        let now = CFAbsoluteTimeGetCurrent()
+        guard now >= sleepWakeCooldownUntil, (now - lastSleepInputCheckAt) >= 0.8 else { return }
+        lastSleepInputCheckAt = now
+
+        let currentCount = HIDPPController.readLogitechHIDEnqueueCount(forProductIds: sleepWatchedProductIds)
+        guard currentCount > sleepBaselineEnqueueCount else { return }
+
+        sleepBaselineEnqueueCount = currentCount
+        sleepWakeProbeInFlight = true
+        teardownSleepWakeMonitor()
+        // Allow 150ms for the peripheral's HID++ responder to settle after RF wake-up
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) { [weak self] in
+            self?.hidController?.requestRefresh(reason: "inputWake", fullDiscovery: false, forceWidgetReload: false)
+        }
+    }
+
+    func menuWillOpen(_ menu: NSMenu) {
+        guard menu === mainMenu else { return }
+        let hasSleeping = currentSnapshot.devices.contains(where: \.isSleeping)
+        let isStale = Date().timeIntervalSince(currentSnapshot.lastPollAt) >= 60
+        if currentSnapshot.devices.isEmpty || hasSleeping || isStale {
+            hidController?.requestRefresh(
+                reason: "menuOpen",
+                fullDiscovery: currentSnapshot.devices.isEmpty,
+                forceWidgetReload: false
+            )
+        }
     }
 
     // MARK: - Cached Dynamic Menu Bar Rendering
@@ -481,9 +587,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCent
 
         if showMenuBarPercentage {
             var attrs: [NSAttributedString.Key: Any] = [.font: Self.statusFont]
-            if let dev = device, dev.isSleeping {
-                attrs[.foregroundColor] = NSColor.secondaryLabelColor
-            } else if let dev = device, !dev.chargingState.isCharging, lowBatteryThreshold > 0, dev.percentage <= lowBatteryThreshold {
+            if let dev = device, !dev.isSleeping, !dev.chargingState.isCharging, lowBatteryThreshold > 0, dev.percentage <= lowBatteryThreshold {
                 attrs[.foregroundColor] = dev.percentage <= 10 ? NSColor.systemRed : NSColor.systemOrange
             }
             button.attributedTitle = NSAttributedString(string: percentText, attributes: attrs)

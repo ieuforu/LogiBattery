@@ -36,12 +36,14 @@ public final class HIDPPController {
     private static let featureBatteryStatus: UInt16 = 0x1000
     private static let featureBatteryVoltage: UInt16 = 0x1001
     private static let featureUnifiedBattery: UInt16 = 0x1004
+    private static let featureWirelessDeviceStatus: UInt16 = 0x1D4B
 
     private struct CachedSlotMetadata {
         let name: String
         let deviceKind: DeviceKind
         let featureId: UInt16
         let featureIndex: UInt8
+        let wirelessStatusFeatureIndex: UInt8?
         let isWired: Bool
         let supportsSoC: Bool
     }
@@ -376,6 +378,18 @@ public final class HIDPPController {
             return
         }
 
+        // 0x1D4B Wireless Device Status broadcast or any broadcast from a currently sleeping slot -> immediate wake sync
+        let isWirelessStatusEvent = (managed.slotCache[slot]?.wirelessStatusFeatureIndex == subOrFeat)
+        let wasSleeping = (managed.lastKnownDevices[slot]?.isSleeping == true)
+        if isWirelessStatusEvent || wasSleeping {
+            lastActivityPollAt = CFAbsoluteTimeGetCurrent()
+            let needDiscovery = (managed.slotCache[slot] == nil)
+            performOnWorker { [weak self] in
+                self?.refreshOnWorker(reason: "linkWake", fullDiscovery: needDiscovery, forceWidgetReload: false)
+            }
+            return
+        }
+
         // Other unsolicited broadcast (only trigger cached 1-packet sync with >= 10s cooldown & not mid-request)
         let now = CFAbsoluteTimeGetCurrent()
         guard activeRequest == nil, (now - lastActivityPollAt) >= 10.0 else { return }
@@ -409,8 +423,9 @@ public final class HIDPPController {
             if managed.isLightspeed {
                 candidateSlots = [1]
             } else if managed.isMultiSlot {
-                if !fullDiscovery && !managed.slotCache.isEmpty {
-                    candidateSlots = Array(managed.slotCache.keys).sorted()
+                let knownSlots = Set(managed.slotCache.keys).union(managed.lastKnownDevices.keys)
+                if !fullDiscovery && !knownSlots.isEmpty {
+                    candidateSlots = knownSlots.sorted()
                 } else {
                     candidateSlots = [1, 2, 3, 4, 5, 6]
                 }
@@ -479,6 +494,8 @@ public final class HIDPPController {
         let label: String
         switch reason {
         case "linkWake": label = "唤醒推送"
+        case "inputWake": label = "唤醒同步"
+        case "menuOpen": label = "即时同步"
         case "usbChange": label = "插拔事件"
         case "heartbeat": label = "心跳兜底"
         case "manual", "widgetTap": label = "手动刷新"
@@ -568,12 +585,14 @@ public final class HIDPPController {
                 continue
             }
             let (name, kind) = getDeviceNameAndKind(on: managed, devIdx: slot)
+            let wirelessStatusIdx = isWired ? nil : getFeatureIndex(on: managed, devIdx: slot, featureId: Self.featureWirelessDeviceStatus)
             let finalName = name ?? "Logitech 设备"
             managed.slotCache[slot] = CachedSlotMetadata(
                 name: finalName,
                 deviceKind: kind,
                 featureId: featureId,
                 featureIndex: featIdx,
+                wirelessStatusFeatureIndex: wirelessStatusIdx,
                 isWired: isWired,
                 supportsSoC: supportsSoC
             )
@@ -630,9 +649,53 @@ public final class HIDPPController {
             return false
         }
         let p0 = cur[4], p1 = cur[5], p2 = cur[6]
+        // 0x01 = Wireless notifications (0x41), 0x08 = Software present (forwards HID++ 2.0 broadcasts)
+        let desiredMask: UInt8 = 0x09
+        if (p1 & desiredMask) == desiredMask { return true }
+        if let ack = requestShort(on: managed, devIdx: 0xFF, subId: 0x80, address: 0x00, params: [p0, p1 | desiredMask, p2], timeout: 0.15),
+           ack.count >= 4, ack[2] == 0x80 {
+            return true
+        }
         if (p1 & 0x01) != 0 { return true }
-        let ack = requestShort(on: managed, devIdx: 0xFF, subId: 0x80, address: 0x00, params: [p0, p1 | 0x01, p2], timeout: 0.15)
-        return ack != nil && (ack?.count ?? 0) >= 4 && ack?[2] == 0x80
+        let fallbackAck = requestShort(on: managed, devIdx: 0xFF, subId: 0x80, address: 0x00, params: [p0, p1 | 0x01, p2], timeout: 0.15)
+        return fallbackAck != nil && (fallbackAck?.count ?? 0) >= 4 && fallbackAck?[2] == 0x80
+    }
+
+    /// Reads the kernel `IOHIDEventServiceUserClient` `EnqueueEventCount` for Logitech Generic Desktop HID interfaces.
+    /// Zero TCC / Input Monitoring permissions required and sends zero USB/RF packets (will never wake a sleeping mouse).
+    public static func readLogitechHIDEnqueueCount(forProductIds productIds: Set<Int>? = nil) -> UInt64 {
+        guard let matching = IOServiceMatching("IOHIDInterface") else { return 0 }
+        var iter: io_iterator_t = 0
+        guard IOServiceGetMatchingServices(kIOMainPortDefault, matching, &iter) == KERN_SUCCESS else { return 0 }
+        defer { IOObjectRelease(iter) }
+
+        var total: UInt64 = 0
+        while case let service = IOIteratorNext(iter), service != 0 {
+            defer { IOObjectRelease(service) }
+            let vid = (IORegistryEntryCreateCFProperty(service, kIOHIDVendorIDKey as CFString, kCFAllocatorDefault, 0)?.takeRetainedValue() as? Int) ?? 0
+            guard vid == logitechVendorID else { continue }
+            if let pids = productIds, !pids.isEmpty {
+                let pid = (IORegistryEntryCreateCFProperty(service, kIOHIDProductIDKey as CFString, kCFAllocatorDefault, 0)?.takeRetainedValue() as? Int) ?? 0
+                guard pids.contains(pid) else { continue }
+            }
+            let usagePage = (IORegistryEntryCreateCFProperty(service, kIOHIDPrimaryUsagePageKey as CFString, kCFAllocatorDefault, 0)?.takeRetainedValue() as? Int) ?? 0
+            guard usagePage == 0x01 else { continue }
+
+            var childIter: io_iterator_t = 0
+            guard IORegistryEntryCreateIterator(service, kIOServicePlane, IOOptionBits(kIORegistryIterateRecursively), &childIter) == KERN_SUCCESS else {
+                continue
+            }
+            defer { IOObjectRelease(childIter) }
+
+            while case let child = IOIteratorNext(childIter), child != 0 {
+                defer { IOObjectRelease(child) }
+                if let dbg = IORegistryEntryCreateCFProperty(child, "DebugState" as CFString, kCFAllocatorDefault, 0)?.takeRetainedValue() as? [String: Any],
+                   let count = (dbg["EnqueueEventCount"] as? NSNumber)?.uint64Value {
+                    total &+= count
+                }
+            }
+        }
+        return total
     }
 
     private func requestShort(

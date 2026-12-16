@@ -50,11 +50,11 @@ Matches Apple's native Batteries widget ring aesthetic and adapts automatically 
 
 - **Pure Native, Ultra-Lightweight**: Built with Swift (`IOKit` + `AppKit` + `SwiftUI` + `WidgetKit`) — zero Electron, zero WebView, zero third-party dependencies.
 - **No Input Monitoring Permission Required**: Accesses only Logitech's vendor-specific HID++ channel (`UsagePage 0xFF00`) without reading keyboard or mouse input events.
-- **Hardware Event-Stream + Single-Handle Cache (`v1.2.1`)**:
+- **Hardware Event-Stream + Single-Handle Cache (`v1.2.2`)**:
   - Reuses a **single `IOHIDManager`** on a background RunLoop, caching device name, type, and battery Feature slot after the first handshake so subsequent refreshes send **1 × 20-byte packet** (6 packets → 1 packet) with rotating `swId (1–15)` to prevent stale reply mismatches.
-  - Enables and re-verifies receiver HID++ 1.0 Register `0x00` (`Wireless Notifications`, read-modify-write) after macOS sleep/wake, safely tears down IOHID callbacks on hotplug, and syncs cached state across wired USB-C and wireless modes.
+  - Enables and re-verifies receiver HID++ 1.0 Register `0x00` (`Wireless + Software Present`, `0x09`, read-modify-write) after macOS sleep/wake, listens for `0x1D4B` wireless status broadcasts, safely tears down IOHID callbacks on hotplug, and syncs cached state across wired USB-C and wireless modes.
   - Parses hardware `0x1004` / `0x1000` / `0x1001` broadcast battery reports directly with **zero extra USB queries**.
-  - Detects receiver `0x41` wireless sleep events and **stops timers completely (0 polling while asleep)**, waking instantly on hardware push when you move the mouse.
+  - Stops timers completely while asleep (**0 USB polling while asleep**) and wakes instantly via hardware `0x41` / `0x1D4B` broadcasts or zero-permission `IORegistry` activity detection when a Lightspeed mouse resumes from RF idle sleep.
   - Adaptive fallback heartbeat: 60s while charging / 15 min on wireless / 0 polling when asleep or disconnected — **`0.0%` idle CPU**.
 - **Isolated Alert Subprocess**: Native frosted-glass banner + alert sound run in a short-lived `--banner` subprocess that exits after fading out (5s), letting macOS reclaim 100% of CoreAudio and GPU memory so the menu bar app stays around **~13–16 MB** indefinitely.
 - **Automatic Multi-Device Layout**: Identifies mice, keyboards, headsets, and gamepads via HID++ `0x0005`. When multiple Logitech peripherals are connected (e.g., Bolt / Unifying receivers), the 1×1 widget switches to a 2×2 grid and the 2×1 widget shows side-by-side rings.
