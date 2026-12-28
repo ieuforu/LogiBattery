@@ -23,20 +23,6 @@ final class LogiBatteryAppMain {
 }
 
 final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCenterDelegate, NSMenuDelegate {
-    private enum HeartbeatMode: Equatable {
-        case off(reason: String)
-        case charging        // 60s fallback while plugged in & charging
-        case activeWireless  // 15m fallback while active on wireless
-
-        var interval: TimeInterval? {
-            switch self {
-            case .off: return nil
-            case .charging: return 60
-            case .activeWireless: return 900
-            }
-        }
-    }
-
     private static let timeFormatter: DateFormatter = {
         let f = DateFormatter()
         f.dateFormat = "HH:mm:ss"
@@ -58,8 +44,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCent
     private var lastStatusRenderKey: String = ""
 
     private var hidController: HIDPPController?
-    private var heartbeatTimer: Timer?
-    private var currentHeartbeatMode: HeartbeatMode = .off(reason: "init")
     private var instanceLockFD: Int32 = -1
 
     // Zero-permission sleep wake detection (active ONLY while >=1 wireless device is sleeping)
@@ -75,9 +59,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCent
     private var currentSnapshot: BatterySnapshot = SharedBatteryStore.load()
         ?? BatterySnapshot(devices: [], receiverConnected: false, lastPollAt: .distantPast)
     private var lastSyncLabel: String = "事件驱动"
-    private var notifiedLowBatteryDeviceKeys: Set<String> = []
-    private var activelyChargingDeviceKeys: Set<String> = []
-    private var notifiedFullChargeDeviceKeys: Set<String> = []
+    private var alerts = BatteryAlerts()
+    private let runtime = RuntimeEstimator()
 
     // Preferences keys
     private let prefThresholdKey = "lowBatteryThreshold"
@@ -99,7 +82,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCent
         }
         set {
             UserDefaults.standard.set(newValue, forKey: prefThresholdKey)
-            notifiedLowBatteryDeviceKeys.removeAll()
+            alerts.resetLow()
             updateMenuPreferenceStates()
             updateStatusItemAppearance()
         }
@@ -153,7 +136,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCent
 
     func applicationWillTerminate(_ notification: Notification) {
         hidController?.stop()
-        heartbeatTimer?.invalidate()
         teardownSleepWakeMonitor()
         CFNotificationCenterRemoveEveryObserver(
             CFNotificationCenterGetDarwinNotifyCenter(),
@@ -265,6 +247,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCent
             object: nil
         )
 
+        NSWorkspace.shared.notificationCenter.addObserver(
+            self, selector: #selector(handleSystemSleep), name: NSWorkspace.willSleepNotification, object: nil
+        )
         let observer = Unmanaged.passUnretained(self).toOpaque()
         CFNotificationCenterAddObserver(
             CFNotificationCenterGetDarwinNotifyCenter(),
@@ -280,7 +265,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCent
         )
     }
 
+    @objc private func handleSystemSleep() { runtime.interrupt() }
+
     @objc private func handleSystemWake() {
+        runtime.interrupt()
         DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) { [weak self] in
             self?.hidController?.requestRefresh(reason: "wake", fullDiscovery: false, forceWidgetReload: false)
         }
@@ -296,85 +284,21 @@ final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCent
         switch event {
         case let .snapshotUpdated(snapshot, syncLabel, forceWidgetReload, _):
             commitSnapshot(snapshot, syncLabel: syncLabel, forceWidgetReload: forceWidgetReload)
-
-        case let .batteryBroadcast(productId, slot, percentage, chargingState):
-            applyDirectBatteryBroadcast(
-                productId: productId,
-                slot: slot,
-                percentage: percentage,
-                chargingState: chargingState
-            )
-
-        case let .deviceEnteredSleep(productId, slot):
-            applySleepTransition(productId: productId, slot: slot)
         }
     }
 
-    private func applyDirectBatteryBroadcast(
-        productId: Int,
-        slot: UInt8,
-        percentage: Int,
-        chargingState: ChargingState
-    ) {
-        guard let idx = currentSnapshot.devices.firstIndex(where: { $0.productId == productId && $0.slot == slot }) else {
-            hidController?.requestRefresh(reason: "broadcastNewDevice", fullDiscovery: true, forceWidgetReload: false)
-            return
-        }
-
-        var updatedDevices = currentSnapshot.devices
-        let old = updatedDevices[idx]
-        updatedDevices[idx] = MouseBatteryDevice(
-            id: old.id,
-            name: old.name,
-            deviceKind: old.deviceKind,
-            percentage: percentage,
-            chargingState: chargingState,
-            isWired: old.isWired,
-            isSleeping: false,
-            productId: old.productId,
-            slot: old.slot,
-            updatedAt: Date()
-        )
-        let newSnapshot = BatterySnapshot(devices: updatedDevices, receiverConnected: true, lastPollAt: Date())
-        commitSnapshot(newSnapshot, syncLabel: "硬件推送", forceWidgetReload: false)
-    }
-
-    private func applySleepTransition(productId: Int, slot: UInt8) {
-        guard let idx = currentSnapshot.devices.firstIndex(where: { $0.productId == productId && $0.slot == slot && !$0.isWired }) else {
-            return
-        }
-        var updatedDevices = currentSnapshot.devices
-        let old = updatedDevices[idx]
-        guard !old.isSleeping else { return }
-
-        updatedDevices[idx] = MouseBatteryDevice(
-            id: old.id,
-            name: old.name,
-            deviceKind: old.deviceKind,
-            percentage: old.percentage,
-            chargingState: .discharging,
-            isWired: false,
-            isSleeping: true,
-            productId: old.productId,
-            slot: old.slot,
-            updatedAt: old.updatedAt
-        )
-        let newSnapshot = BatterySnapshot(
-            devices: updatedDevices,
-            receiverConnected: currentSnapshot.receiverConnected,
-            lastPollAt: Date()
-        )
-        commitSnapshot(newSnapshot, syncLabel: "休眠零轮询", forceWidgetReload: false)
-    }
-
-    private func commitSnapshot(_ newSnapshot: BatterySnapshot, syncLabel: String, forceWidgetReload: Bool) {
+    private func commitSnapshot(_ snapshot: BatterySnapshot, syncLabel: String, forceWidgetReload: Bool) {
+        var newSnapshot = snapshot
+        runtime.update(&newSnapshot.devices)
         let previousDevices = currentSnapshot.devices
         let meaningfulChange: Bool = {
             guard newSnapshot.devices.count == previousDevices.count else { return true }
             for (a, b) in zip(newSnapshot.devices, previousDevices) {
                 if a.name != b.name || a.percentage != b.percentage ||
                     a.chargingState != b.chargingState || a.isWired != b.isWired ||
-                    a.isSleeping != b.isSleeping || a.deviceKind != b.deviceKind {
+                    a.isSleeping != b.isSleeping || a.deviceKind != b.deviceKind ||
+                    a.statusDescription != b.statusDescription || a.percentageText != b.percentageText ||
+                    a.estimatedHours != b.estimatedHours {
                     return true
                 }
             }
@@ -393,39 +317,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCent
         }
 
         updateStatusItemAppearance()
-        rescheduleAdaptiveHeartbeat(for: newSnapshot)
         rescheduleSleepWakeMonitor(for: newSnapshot, afterInputWakeProbe: wasInputWakeProbe)
         updateDynamicDeviceMenuItems()
         evaluateBatteryNotifications(for: newSnapshot)
-    }
-
-    // MARK: - Adaptive Heartbeat (0-Poll While Sleeping)
-
-    private func rescheduleAdaptiveHeartbeat(for snapshot: BatterySnapshot) {
-        let desiredMode: HeartbeatMode
-        if !snapshot.receiverConnected || snapshot.devices.isEmpty {
-            desiredMode = .off(reason: "未连接")
-        } else if snapshot.devices.allSatisfy({ $0.isSleeping }) {
-            desiredMode = .off(reason: "休眠零轮询")
-        } else if snapshot.devices.contains(where: { $0.chargingState.isCharging }) {
-            desiredMode = .charging
-        } else {
-            desiredMode = .activeWireless
-        }
-
-        guard desiredMode != currentHeartbeatMode else { return }
-        currentHeartbeatMode = desiredMode
-
-        heartbeatTimer?.invalidate()
-        heartbeatTimer = nil
-
-        guard let interval = desiredMode.interval else { return }
-        let timer = Timer.scheduledTimer(withTimeInterval: interval, repeats: true) { [weak self] _ in
-            // Single cached 20-byte packet (~6-10ms), no USB re-enumeration
-            self?.hidController?.requestRefresh(reason: "heartbeat", fullDiscovery: false, forceWidgetReload: false)
-        }
-        timer.tolerance = interval >= 600 ? 60 : 5
-        heartbeatTimer = timer
     }
 
     // MARK: - Zero-Permission Sleep Wake Monitor (0 USB Packets While Asleep)
@@ -507,9 +401,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCent
 
     func menuWillOpen(_ menu: NSMenu) {
         guard menu === mainMenu else { return }
-        let hasSleeping = currentSnapshot.devices.contains(where: \.isSleeping)
-        let isStale = Date().timeIntervalSince(currentSnapshot.lastPollAt) >= 60
-        if currentSnapshot.devices.isEmpty || hasSleeping || isStale {
+        let isStale = currentSnapshot.devices.contains { !$0.isSleeping && Date().timeIntervalSince($0.updatedAt) >= 60 }
+        if currentSnapshot.devices.isEmpty || isStale {
             hidController?.requestRefresh(
                 reason: "menuOpen",
                 fullDiscovery: currentSnapshot.devices.isEmpty,
@@ -551,15 +444,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCent
         let percentText: String
 
         if let dev = device {
-            if dev.chargingState.isCharging {
+            if dev.hasChargingError {
+                symbolName = "exclamationmark.triangle.fill"
+                tintKey = "red"
+                tintColor = .systemRed
+            } else if dev.isActivelyCharging {
                 symbolName = "bolt.fill"
                 tintKey = "green"
                 tintColor = .systemGreen
-            } else if dev.isSleeping {
+            } else if dev.isUnavailable {
                 symbolName = dev.deviceKind.sfSymbolName(sleeping: true)
                 tintKey = "template"
                 tintColor = nil
-            } else if lowBatteryThreshold > 0 && dev.percentage <= lowBatteryThreshold {
+            } else if dev.isOnBattery && lowBatteryThreshold > 0 && dev.percentage <= lowBatteryThreshold {
                 symbolName = dev.deviceKind.sfSymbolName(sleeping: false)
                 tintKey = dev.percentage <= 10 ? "red" : "orange"
                 tintColor = dev.percentage <= 10 ? .systemRed : .systemOrange
@@ -568,7 +465,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCent
                 tintKey = "template"
                 tintColor = nil
             }
-            percentText = " \(dev.percentage)%"
+            percentText = " \(dev.percentageText)"
         } else {
             symbolName = "computermouse"
             tintKey = "template"
@@ -576,7 +473,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCent
             percentText = " --"
         }
 
-        let renderKey = "\(symbolName)|\(tintKey)|\(showMenuBarPercentage)|\(percentText)|\(device?.isSleeping ?? false)|\(device?.chargingState.rawValue ?? "")|\(device?.isWired ?? false)|\(currentSnapshot.devices.count)"
+        let renderKey = "\(symbolName)|\(tintKey)|\(showMenuBarPercentage)|\(percentText)|\(device?.isSleeping ?? false)|\(device?.chargingState.rawValue ?? "")|\(device?.isWired ?? false)|\(device?.statusDescription ?? "")|\(currentSnapshot.devices.count)"
         if renderKey == lastStatusRenderKey {
             return
         }
@@ -587,7 +484,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCent
 
         if showMenuBarPercentage {
             var attrs: [NSAttributedString.Key: Any] = [.font: Self.statusFont]
-            if let dev = device, !dev.isSleeping, !dev.chargingState.isCharging, lowBatteryThreshold > 0, dev.percentage <= lowBatteryThreshold {
+            if let dev = device, dev.isOnBattery, lowBatteryThreshold > 0, dev.percentage <= lowBatteryThreshold {
                 attrs[.foregroundColor] = dev.percentage <= 10 ? NSColor.systemRed : NSColor.systemOrange
             }
             button.attributedTitle = NSAttributedString(string: percentText, attributes: attrs)
@@ -596,10 +493,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCent
         }
 
         if currentSnapshot.devices.count > 1 {
-            let summary = currentSnapshot.devices.map { "\($0.shortName): \($0.percentage)%" }.joined(separator: " | ")
+            let summary = currentSnapshot.devices.map { "\($0.shortName): \($0.percentageText)" }.joined(separator: " | ")
             button.toolTip = summary
         } else if let dev = device {
-            button.toolTip = "\(dev.name) · \(dev.percentage)% (\(dev.statusDescription))"
+            button.toolTip = "\(dev.name) · \(dev.percentageText) (\(dev.statusDescription))"
         } else {
             button.toolTip = "LogiBattery · 未检测到罗技设备"
         }
@@ -615,14 +512,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCent
         if currentSnapshot.devices.isEmpty {
             lines.append("未检测到罗技 HID++ 设备")
         } else if currentSnapshot.devices.count == 1, let dev = currentSnapshot.devices.first {
-            let bolt = dev.chargingState.isCharging ? " ⚡" : ""
+            let bolt = dev.isActivelyCharging ? " ⚡" : ""
             lines.append(dev.name)
-            lines.append("电量：\(dev.percentage)%\(bolt) · \(dev.statusDescription)")
+            lines.append("电量：\(dev.percentageText)\(bolt) · \(dev.statusDescription)")
+            if let remaining = dev.runtimeText { lines.append(remaining) }
             lines.append("上次同步：\(Self.timeFormatter.string(from: dev.updatedAt))（\(lastSyncLabel)）")
         } else {
             for dev in currentSnapshot.devices {
-                let bolt = dev.chargingState.isCharging ? " ⚡" : ""
-                lines.append("\(dev.shortName) · \(dev.percentage)%\(bolt)（\(dev.statusDescription)）")
+                let bolt = dev.isActivelyCharging ? " ⚡" : ""
+                lines.append("\(dev.shortName) · \(dev.percentageText)\(bolt)（\(dev.statusDescription)）")
+                if let remaining = dev.runtimeText { lines.append(remaining) }
             }
             let latest = currentSnapshot.devices.map(\.updatedAt).max() ?? currentSnapshot.lastPollAt
             lines.append("上次同步：\(Self.timeFormatter.string(from: latest))（\(lastSyncLabel)）")
@@ -688,62 +587,24 @@ final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCent
 
     // MARK: - Per-Device Low-Battery & Full-Charge Notifications (Isolated Banner Subprocess Fallback)
 
-    /// Stable key across wired (USB-C) and wireless (receiver) transports for the same physical device.
-    private func deviceNotificationKey(for dev: MouseBatteryDevice) -> String {
-        let normalized = dev.name.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        return normalized.isEmpty ? dev.id : normalized
-    }
-
     private func evaluateBatteryNotifications(for snapshot: BatterySnapshot) {
-        let threshold = lowBatteryThreshold
-
-        for dev in snapshot.devices {
-            let key = deviceNotificationKey(for: dev)
-
-            // 1. Full-charge transition tracking (only fires after actively charging in this cycle)
-            let reachedFullCharge = dev.chargingState == .full
-                || (dev.isWired && dev.percentage >= 100 && !dev.chargingState.isCharging && dev.chargingState != .error)
-            if dev.chargingState.isCharging {
-                activelyChargingDeviceKeys.insert(key)
-                if dev.percentage <= 95 {
-                    notifiedFullChargeDeviceKeys.remove(key)
-                }
-            } else if reachedFullCharge {
-                if notifyOnFullCharge,
-                   activelyChargingDeviceKeys.contains(key),
-                   !notifiedFullChargeDeviceKeys.contains(key) {
-                    notifiedFullChargeDeviceKeys.insert(key)
-                    activelyChargingDeviceKeys.remove(key)
-                    postNotification(
-                        title: "\(dev.shortName) 已充满电",
-                        body: "当前电量 \(dev.percentage)%，可以拔掉充电线换回无线接收器了。",
-                        percentage: dev.percentage,
-                        isLow: false,
-                        symbolName: dev.deviceKind.sfSymbolName(sleeping: false)
-                    )
-                }
-            } else if !dev.chargingState.isPluggedIn && !dev.isWired {
-                activelyChargingDeviceKeys.remove(key)
-                notifiedFullChargeDeviceKeys.remove(key)
+        let events = alerts.evaluate(snapshot.devices, threshold: lowBatteryThreshold, notifyFull: notifyOnFullCharge)
+        for (dev, kind) in events {
+            let title: String
+            let body: String
+            switch kind {
+            case .full:
+                title = "\(dev.shortName) 已充满电"
+                body = dev.isWired ? "当前电量 \(dev.percentageText)，可以拔掉充电线了。" : "当前电量 \(dev.percentageText)。"
+            case .low:
+                title = "\(dev.shortName) 电量低"
+                body = "当前剩余电量 \(dev.percentageText)，请记得及时充电。"
+            case .error:
+                title = "\(dev.shortName) 充电异常"
+                body = "设备报告充电异常，请检查充电线和电源连接。"
             }
-
-            // 2. Low-battery alert tracking
-            guard threshold > 0 else { continue }
-            if dev.chargingState.isPluggedIn || dev.percentage > threshold + 5 {
-                notifiedLowBatteryDeviceKeys.remove(key)
-                continue
-            }
-            guard !dev.isSleeping, dev.percentage <= threshold, !notifiedLowBatteryDeviceKeys.contains(key) else {
-                continue
-            }
-            notifiedLowBatteryDeviceKeys.insert(key)
-            postNotification(
-                title: "\(dev.shortName) 电量低",
-                body: "当前剩余电量 \(dev.percentage)%，请记得及时充电。",
-                percentage: dev.percentage,
-                isLow: true,
-                symbolName: dev.deviceKind.sfSymbolName(sleeping: false)
-            )
+            postNotification(title: title, body: body, percentage: dev.percentage, isLow: kind != .full,
+                             symbolName: kind == .error ? "exclamationmark.triangle.fill" : dev.deviceKind.sfSymbolName(sleeping: false))
         }
     }
 

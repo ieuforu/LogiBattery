@@ -167,21 +167,21 @@ struct LogiBatteryWidgetEntryView: View {
             VStack(spacing: 8) {
                 AppleBatteryRingView(
                     percentage: device.percentage,
-                    symbolName: device.deviceKind.sfSymbolName(sleeping: device.isSleeping),
-                    isCharging: device.chargingState.isCharging,
-                    isSleeping: device.isSleeping,
+                    symbolName: device.hasChargingError ? "exclamationmark.triangle.fill" : device.deviceKind.sfSymbolName(sleeping: device.isUnavailable),
+                    isCharging: device.isActivelyCharging,
+                    isSleeping: device.isUnavailable,
                     diameter: 74,
                     lineWidth: 8.5
                 )
                 .padding(.top, 2)
 
                 VStack(spacing: 2) {
-                    Text("\(device.percentage)%")
+                    Text("\(device.percentageText)")
                         .font(.system(size: 21, weight: .semibold, design: .rounded))
                         .monospacedDigit()
-                        .foregroundStyle(device.isSleeping ? .secondary : .primary)
+                        .foregroundStyle(device.isUnavailable ? .secondary : .primary)
 
-                    Text(device.isSleeping ? "休眠中" : device.shortName)
+                    Text(device.isUnavailable || device.hasChargingError ? device.statusDescription : device.shortName)
                         .font(.system(size: 10, weight: .medium))
                         .foregroundStyle(.secondary)
                         .lineLimit(1)
@@ -198,16 +198,16 @@ struct LogiBatteryWidgetEntryView: View {
                     VStack(spacing: 3) {
                         AppleBatteryRingView(
                             percentage: device.percentage,
-                            symbolName: device.deviceKind.sfSymbolName(sleeping: device.isSleeping),
-                            isCharging: device.chargingState.isCharging,
-                            isSleeping: device.isSleeping,
+                            symbolName: device.hasChargingError ? "exclamationmark.triangle.fill" : device.deviceKind.sfSymbolName(sleeping: device.isUnavailable),
+                            isCharging: device.isActivelyCharging,
+                            isSleeping: device.isUnavailable,
                             diameter: 42,
                             lineWidth: 5
                         )
-                        Text("\(device.percentage)%")
+                        Text("\(device.percentageText)")
                             .font(.system(size: 11, weight: .semibold, design: .rounded))
                             .monospacedDigit()
-                            .foregroundStyle(device.isSleeping ? .secondary : .primary)
+                            .foregroundStyle(device.isUnavailable ? .secondary : .primary)
                     }
                 }
             }
@@ -247,9 +247,9 @@ struct LogiBatteryWidgetEntryView: View {
             HStack(spacing: 18) {
                 AppleBatteryRingView(
                     percentage: device.percentage,
-                    symbolName: device.deviceKind.sfSymbolName(sleeping: device.isSleeping),
-                    isCharging: device.chargingState.isCharging,
-                    isSleeping: device.isSleeping,
+                    symbolName: device.hasChargingError ? "exclamationmark.triangle.fill" : device.deviceKind.sfSymbolName(sleeping: device.isUnavailable),
+                    isCharging: device.isActivelyCharging,
+                    isSleeping: device.isUnavailable,
                     diameter: 84,
                     lineWidth: 9.5
                 )
@@ -262,18 +262,21 @@ struct LogiBatteryWidgetEntryView: View {
                         .minimumScaleFactor(0.85)
 
                     HStack(alignment: .firstTextBaseline, spacing: 6) {
-                        Text("\(device.percentage)%")
+                        Text("\(device.percentageText)")
                             .font(.system(size: 32, weight: .bold, design: .rounded))
                             .monospacedDigit()
-                            .foregroundStyle(device.isSleeping ? .secondary : .primary)
+                            .foregroundStyle(device.isUnavailable ? .secondary : .primary)
 
-                        if device.chargingState.isCharging {
+                        if device.isActivelyCharging {
                             Image(systemName: "bolt.fill")
                                 .font(.system(size: 14, weight: .bold))
                                 .foregroundStyle(Color(red: 0.20, green: 0.84, blue: 0.35))
                         }
                     }
 
+                    if let remaining = device.runtimeText {
+                        Text(remaining).font(.system(size: 11)).foregroundStyle(.secondary)
+                    }
                     HStack(spacing: 6) {
                         Text(device.statusDescription)
                             .font(.system(size: 11, weight: .medium))
@@ -300,20 +303,20 @@ struct LogiBatteryWidgetEntryView: View {
                     VStack(spacing: 7) {
                         AppleBatteryRingView(
                             percentage: device.percentage,
-                            symbolName: device.deviceKind.sfSymbolName(sleeping: device.isSleeping),
-                            isCharging: device.chargingState.isCharging,
-                            isSleeping: device.isSleeping,
+                            symbolName: device.hasChargingError ? "exclamationmark.triangle.fill" : device.deviceKind.sfSymbolName(sleeping: device.isUnavailable),
+                            isCharging: device.isActivelyCharging,
+                            isSleeping: device.isUnavailable,
                             diameter: 60,
                             lineWidth: 6.8
                         )
 
                         VStack(spacing: 1) {
-                            Text("\(device.percentage)%")
+                            Text("\(device.percentageText)")
                                 .font(.system(size: 15, weight: .semibold, design: .rounded))
                                 .monospacedDigit()
-                                .foregroundStyle(device.isSleeping ? .secondary : .primary)
+                                .foregroundStyle(device.isUnavailable ? .secondary : .primary)
 
-                            Text(device.isSleeping ? "休眠中" : device.shortName)
+                            Text(device.isUnavailable || device.hasChargingError ? device.statusDescription : device.shortName)
                                 .font(.system(size: 9.5, weight: .medium))
                                 .foregroundStyle(.secondary)
                                 .lineLimit(1)

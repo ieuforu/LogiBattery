@@ -11,6 +11,7 @@
 		AA0100080000000000000001 /* BatteryBanner.swift in Sources */ = {isa = PBXBuildFile; fileRef = AA02000C0000000000000001 /* BatteryBanner.swift */; };
 		AA0100020000000000000001 /* BatteryModels.swift in Sources */ = {isa = PBXBuildFile; fileRef = AA0200020000000000000001 /* BatteryModels.swift */; };
 		AA0100030000000000000001 /* HIDPPBatteryReader.swift in Sources */ = {isa = PBXBuildFile; fileRef = AA0200030000000000000001 /* HIDPPBatteryReader.swift */; };
+		AA0100090000000000000001 /* PowerManagement.swift in Sources */ = {isa = PBXBuildFile; fileRef = AA02000D0000000000000001 /* PowerManagement.swift */; };
 		AA0100040000000000000001 /* AppIcon.icns in Resources */ = {isa = PBXBuildFile; fileRef = AA0200040000000000000001 /* AppIcon.icns */; };
 		AA0100050000000000000001 /* LogiBatteryWidget.appex in Embed Foundation Extensions */ = {isa = PBXBuildFile; fileRef = AA0200090000000000000001 /* LogiBatteryWidget.appex */; settings = {ATTRIBUTES = (RemoveHeadersOnCopy, ); }; };
 		AA0100060000000000000001 /* LogiBatteryWidget.swift in Sources */ = {isa = PBXBuildFile; fileRef = AA0200050000000000000001 /* LogiBatteryWidget.swift */; };
@@ -46,6 +47,7 @@
 		AA02000C0000000000000001 /* BatteryBanner.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = App/BatteryBanner.swift; sourceTree = "<group>"; };
 		AA0200020000000000000001 /* BatteryModels.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Shared/BatteryModels.swift; sourceTree = "<group>"; };
 		AA0200030000000000000001 /* HIDPPBatteryReader.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Shared/HIDPPBatteryReader.swift; sourceTree = "<group>"; };
+		AA02000D0000000000000001 /* PowerManagement.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Shared/PowerManagement.swift; sourceTree = "<group>"; };
 		AA0200040000000000000001 /* AppIcon.icns */ = {isa = PBXFileReference; lastKnownFileType = image.icns; path = App/AppIcon.icns; sourceTree = "<group>"; };
 		AA0200050000000000000001 /* LogiBatteryWidget.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Widget/LogiBatteryWidget.swift; sourceTree = "<group>"; };
 		AA0200060000000000000001 /* Info.plist */ = {isa = PBXFileReference; lastKnownFileType = text.plist.xml; path = App/Info.plist; sourceTree = "<group>"; };
@@ -81,6 +83,7 @@
 				AA02000C0000000000000001 /* BatteryBanner.swift */,
 				AA0200020000000000000001 /* BatteryModels.swift */,
 				AA0200030000000000000001 /* HIDPPBatteryReader.swift */,
+				AA02000D0000000000000001 /* PowerManagement.swift */,
 				AA0200040000000000000001 /* AppIcon.icns */,
 				AA0200050000000000000001 /* LogiBatteryWidget.swift */,
 				AA0200060000000000000001 /* Info.plist */,
@@ -187,6 +190,7 @@
 				AA0100080000000000000001 /* BatteryBanner.swift in Sources */,
 				AA0100020000000000000001 /* BatteryModels.swift in Sources */,
 				AA0100030000000000000001 /* HIDPPBatteryReader.swift in Sources */,
+				AA0100090000000000000001 /* PowerManagement.swift in Sources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};

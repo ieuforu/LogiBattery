@@ -6,10 +6,6 @@ import IOKit.hid
 public enum HIDPPControllerEvent: Sendable {
     /// Complete or incremental snapshot update (from initial handshake, fast cached 1-packet poll, or USB change).
     case snapshotUpdated(snapshot: BatterySnapshot, syncLabel: String, forceWidgetReload: Bool, elapsedMs: Int)
-    /// Direct hardware SSE battery broadcast (`swId == 0`) decoded with zero outgoing USB packets.
-    case batteryBroadcast(productId: Int, slot: UInt8, percentage: Int, chargingState: ChargingState)
-    /// Receiver pushed HID++ 1.0 `0x41` wireless link-down (mouse entered sleep) — caller stops heartbeat timer.
-    case deviceEnteredSleep(productId: Int, slot: UInt8)
 }
 
 /// Unified, single-`IOHIDManager` HID++ 2.0 controller running on one dedicated background `CFRunLoop` thread.
@@ -44,7 +40,7 @@ public final class HIDPPController {
         let featureId: UInt16
         let featureIndex: UInt8
         let wirelessStatusFeatureIndex: UInt8?
-        let isWired: Bool
+        let version: UInt8
         let supportsSoC: Bool
     }
 
@@ -56,7 +52,13 @@ public final class HIDPPController {
         let inputBuffer: UnsafeMutablePointer<UInt8>
         var notificationsConfigured = false
         var slotCache: [UInt8: CachedSlotMetadata] = [:]
-        var lastKnownDevices: [UInt8: MouseBatteryDevice] = [:]
+        var channels: [UInt8: BatteryChannel] = [:]
+        func channel(_ slot: UInt8) -> BatteryChannel {
+            if let existing = channels[slot] { return existing }
+            let value = BatteryChannel()
+            channels[slot] = value
+            return value
+        }
 
         var isReceiver: Bool { isLightspeed || isMultiSlot }
 
@@ -101,6 +103,9 @@ public final class HIDPPController {
     private var swIdCounter: UInt8 = 1
     private var lastActivityPollAt: CFAbsoluteTime = 0
     private var pendingTopologyTimer: CFRunLoopTimer?
+    private var pollTimer: CFRunLoopTimer?
+    private var refreshing = false
+    private var pendingRefresh: (reason: String, discovery: Bool, reload: Bool)?
     private var latestKnownDevices: [MouseBatteryDevice] = []
 
     public init(initialDevices: [MouseBatteryDevice] = [], onEvent: @escaping (HIDPPControllerEvent) -> Void) {
@@ -211,6 +216,7 @@ public final class HIDPPController {
             CFRunLoopRemoveTimer(rl, timer, .defaultMode)
             pendingTopologyTimer = nil
         }
+        if let timer = pollTimer { CFRunLoopTimerInvalidate(timer); pollTimer = nil }
         for (dev, boxPtr) in callbackBoxes {
             if let managed = managedDevices[dev] {
                 IOHIDDeviceRegisterInputReportCallback(dev, managed.inputBuffer, 64, nil, nil)
@@ -245,7 +251,7 @@ public final class HIDPPController {
 
         // Seed last known devices from latest state for sleep & replug resilience
         for prev in latestKnownDevices where prev.productId == pid {
-            managed.lastKnownDevices[prev.slot] = prev
+            managed.channels[prev.slot] = BatteryChannel(prev)
         }
 
         let boxPtr = UnsafeMutablePointer<CallbackBox>.allocate(capacity: 1)
@@ -279,13 +285,21 @@ public final class HIDPPController {
     private func handleDeviceRemovedOnWorker(_ device: IOHIDDevice) {
         let removed = managedDevices.removeValue(forKey: device)
         if let managed = removed {
+            // Preserve the last USB sample even when both endpoints are re-enumerated.
+            for channel in managed.channels.values {
+                if let d = channel.device { remember(d) }
+            }
             IOHIDDeviceRegisterInputReportCallback(device, managed.inputBuffer, 64, nil, nil)
         }
         if let boxPtr = callbackBoxes.removeValue(forKey: device) {
             boxPtr.deinitialize(count: 1)
             boxPtr.deallocate()
         }
-        if removed != nil {
+        if let removed {
+            if !removed.isReceiver {
+                // A rapid unplug/replug can otherwise disappear inside the debounce window.
+                publish(label: "拔线", reload: false)
+            }
             scheduleDebouncedTopologyRefreshOnWorker(delay: 0.35)
         }
     }
@@ -330,19 +344,10 @@ public final class HIDPPController {
         if reportId == 0x10 && subOrFeat == 0x41 && slot >= 1 && slot <= 6 {
             let linkDown = (bytes[4] & 0x40) != 0
             if linkDown {
-                if var known = managed.lastKnownDevices[slot] {
-                    known.isSleeping = true
-                    known.chargingState = .discharging
-                    known.isWired = false
-                    managed.lastKnownDevices[slot] = known
-                }
-                emitEvent(.deviceEnteredSleep(productId: managed.productId, slot: slot))
+                managed.channel(slot).sleep()
+                publish(label: "休眠零轮询", reload: false)
             } else {
-                // Mouse woke up — fast 1-packet cached refresh (or discover if unseen slot)
-                let needDiscovery = (managed.slotCache[slot] == nil)
-                performOnWorker { [weak self] in
-                    self?.refreshOnWorker(reason: "linkWake", fullDiscovery: needDiscovery, forceWidgetReload: false)
-                }
+                requestSlotRefresh(managed, slot: slot, reason: "linkWake")
             }
             return
         }
@@ -361,32 +366,18 @@ public final class HIDPPController {
         if eventIdx == 0x00,
            let cached = managed.slotCache[slot],
            cached.featureIndex == subOrFeat,
-           let (percentage, charging) = Self.decodeBatteryBroadcast(
-               featureId: cached.featureId,
-               bytes: bytes,
-               supportsSoC: cached.supportsSoC
-           ) {
-            if var known = managed.lastKnownDevices[slot] {
-                known.percentage = percentage
-                known.chargingState = charging
-                known.isSleeping = false
-                known.updatedAt = Date()
-                managed.lastKnownDevices[slot] = known
-                recordLatestKnownDevice(known)
-            }
-            emitEvent(.batteryBroadcast(productId: managed.productId, slot: slot, percentage: percentage, chargingState: charging))
+           let reading = Self.decodeBatteryBroadcast(featureId: cached.featureId, bytes: bytes,
+                supportsSoC: cached.supportsSoC, version: cached.version),
+           let known = managed.channels[slot]?.device {
+            managed.channel(slot).receive(reading, for: known, at: Date())
+            publish(label: "硬件推送", reload: false)
             return
         }
 
-        // 0x1D4B Wireless Device Status broadcast or any broadcast from a currently sleeping slot -> immediate wake sync
         let isWirelessStatusEvent = (managed.slotCache[slot]?.wirelessStatusFeatureIndex == subOrFeat)
-        let wasSleeping = (managed.lastKnownDevices[slot]?.isSleeping == true)
-        if isWirelessStatusEvent || wasSleeping {
+        if isWirelessStatusEvent || managed.channels[slot]?.device?.isSleeping == true {
             lastActivityPollAt = CFAbsoluteTimeGetCurrent()
-            let needDiscovery = (managed.slotCache[slot] == nil)
-            performOnWorker { [weak self] in
-                self?.refreshOnWorker(reason: "linkWake", fullDiscovery: needDiscovery, forceWidgetReload: false)
-            }
+            requestSlotRefresh(managed, slot: slot, reason: "linkWake")
             return
         }
 
@@ -394,103 +385,71 @@ public final class HIDPPController {
         let now = CFAbsoluteTimeGetCurrent()
         guard activeRequest == nil, (now - lastActivityPollAt) >= 10.0 else { return }
         lastActivityPollAt = now
-        performOnWorker { [weak self] in
-            self?.refreshOnWorker(reason: "hardwareEvent", fullDiscovery: false, forceWidgetReload: false)
-        }
+        requestSlotRefresh(managed, slot: slot, reason: "hardwareEvent")
     }
 
-    // MARK: - Fast Cached Query (1 Packet) vs First-Time Handshake
+    // Process wake-ups only on the originating endpoint. HID report callbacks
+    // may run inside requestLong's nested run loop, so never nest two requests.
+    private func requestSlotRefresh(_ managed: ManagedHIDDevice, slot: UInt8, reason: String) {
+        guard managed.isReceiver ? (1...6).contains(slot) : slot == 0xFF else { return }
+        managed.channel(slot).requestProbe()
+        requestRefresh(reason: reason)
+    }
 
     private func refreshOnWorker(reason: String, fullDiscovery: Bool, forceWidgetReload: Bool) {
+        guard !isStopped else { return }
+        if refreshing {
+            let previous = pendingRefresh
+            // Targeted link probes stay queued on the channels themselves.
+            let priority = ["hardwareEvent", "linkWake", "heartbeat", "menuOpen", "inputWake",
+                            "widgetTap", "manual", "usbChange", "wake"]
+            let prior = previous?.reason ?? reason
+            let next = (priority.firstIndex(of: prior) ?? 0) > (priority.firstIndex(of: reason) ?? 0) ? prior : reason
+            pendingRefresh = (next, fullDiscovery || previous?.discovery == true, forceWidgetReload || previous?.reload == true)
+            return
+        }
+        refreshing = true
+        defer {
+            refreshing = false
+            if let pending = pendingRefresh {
+                pendingRefresh = nil
+                requestRefresh(reason: pending.reason, fullDiscovery: pending.discovery, forceWidgetReload: pending.reload)
+            }
+        }
         let t0 = CFAbsoluteTimeGetCurrent()
-        var foundDevices: [MouseBatteryDevice] = []
-        let anyDevicePresent = !managedDevices.isEmpty
+        for managed in Array(managedDevices.values) {
+            let slots: [UInt8]
+            if managed.isLightspeed { slots = [1] }
+            else if managed.isMultiSlot {
+                let known = Set(managed.slotCache.keys).union(managed.channels.keys)
+                slots = fullDiscovery || known.isEmpty ? [1, 2, 3, 4, 5, 6] : known.sorted()
+            } else { slots = [0xFF] }
 
-        let shouldReverifyNotifications = (reason == "wake" || fullDiscovery)
-        for managed in managedDevices.values {
-            if managed.isReceiver {
-                if shouldReverifyNotifications {
-                    managed.notificationsConfigured = false
+            var checkNotifications = managed.isReceiver && (!managed.notificationsConfigured || reason == "wake" || fullDiscovery)
+            for slot in slots {
+                guard !isStopped, managedDevices[managed.device] === managed else { break }
+                let channel = managed.channel(slot)
+                guard channel.shouldQuery(reason: reason, at: Date()) else { continue }
+                if checkNotifications {
+                    checkNotifications = false
+                    managed.notificationsConfigured = ensureWirelessNotificationsEnabled(on: managed)
+                    guard managedDevices[managed.device] === managed,
+                          channel.shouldQuery(reason: reason, at: Date()) else { continue }
                 }
-                if !managed.notificationsConfigured {
-                    if ensureWirelessNotificationsEnabled(on: managed) {
-                        managed.notificationsConfigured = true
-                    }
-                }
-            }
-
-            let candidateSlots: [UInt8]
-            if managed.isLightspeed {
-                candidateSlots = [1]
-            } else if managed.isMultiSlot {
-                let knownSlots = Set(managed.slotCache.keys).union(managed.lastKnownDevices.keys)
-                if !fullDiscovery && !knownSlots.isEmpty {
-                    candidateSlots = knownSlots.sorted()
+                let revision = channel.revision
+                let sample = querySlot(on: managed, slot: slot, isWired: !managed.isReceiver,
+                                       forceRediscover: fullDiscovery || channel.failures >= 2)
+                // A sleep event or newer broadcast may have arrived during this request.
+                guard managedDevices[managed.device] === managed, revision == channel.revision else { continue }
+                if let (identity, reading) = sample {
+                    channel.receive(reading, for: identity, at: Date())
+                } else if channel.device != nil || !managed.isMultiSlot {
+                    channel.miss(wired: !managed.isReceiver, at: Date())
                 } else {
-                    candidateSlots = [1, 2, 3, 4, 5, 6]
-                }
-            } else {
-                candidateSlots = [0xFF]
-            }
-
-            for slot in candidateSlots {
-                if let device = querySlot(on: managed, slot: slot, isWired: !managed.isReceiver, forceRediscover: fullDiscovery) {
-                    managed.lastKnownDevices[slot] = device
-                    recordLatestKnownDevice(device)
-                    foundDevices.append(device)
-                } else if let prev = managed.lastKnownDevices[slot] {
-                    // Preserve cached device as sleeping if receiver is still plugged in
-                    let sleeping = MouseBatteryDevice(
-                        id: prev.id,
-                        name: prev.name,
-                        deviceKind: prev.deviceKind,
-                        percentage: prev.percentage,
-                        chargingState: .discharging,
-                        isWired: false,
-                        isSleeping: true,
-                        productId: prev.productId,
-                        slot: prev.slot,
-                        updatedAt: prev.updatedAt
-                    )
-                    managed.lastKnownDevices[slot] = sleeping
-                    foundDevices.append(sleeping)
+                    managed.channels[slot] = nil  // unpaired receiver slot
                 }
             }
         }
-
-        // Deduplicate if the same mouse is plugged in via USB-C cable AND paired to receiver
-        var deduped: [MouseBatteryDevice] = []
-        for dev in foundDevices {
-            if let existingIdx = deduped.firstIndex(where: { $0.name.caseInsensitiveCompare(dev.name) == .orderedSame }) {
-                let existing = deduped[existingIdx]
-                let preferNew: Bool
-                if dev.isWired != existing.isWired {
-                    preferNew = dev.isWired
-                } else if dev.chargingState.isCharging != existing.chargingState.isCharging {
-                    preferNew = dev.chargingState.isCharging
-                } else {
-                    preferNew = existing.isSleeping && !dev.isSleeping
-                }
-                if preferNew {
-                    deduped[existingIdx] = dev
-                }
-            } else {
-                deduped.append(dev)
-            }
-        }
-
-        // Stable ordering: active before sleeping, then name
-        deduped.sort { a, b in
-            if a.isSleeping != b.isSleeping { return !a.isSleeping }
-            return a.name.localizedCaseInsensitiveCompare(b.name) == .orderedAscending
-        }
-
-        let elapsedMs = Int((CFAbsoluteTimeGetCurrent() - t0) * 1000)
-        let snapshot = BatterySnapshot(
-            devices: deduped,
-            receiverConnected: anyDevicePresent,
-            lastPollAt: Date()
-        )
         let label: String
         switch reason {
         case "linkWake": label = "唤醒推送"
@@ -501,113 +460,68 @@ public final class HIDPPController {
         case "manual", "widgetTap": label = "手动刷新"
         default: label = "事件驱动"
         }
-
-        emitEvent(.snapshotUpdated(snapshot: snapshot, syncLabel: label, forceWidgetReload: forceWidgetReload, elapsedMs: elapsedMs))
+        publish(label: label, reload: forceWidgetReload, elapsed: Int((CFAbsoluteTimeGetCurrent() - t0) * 1000))
     }
 
-    private func recordLatestKnownDevice(_ device: MouseBatteryDevice) {
-        if let idx = latestKnownDevices.firstIndex(where: { $0.productId == device.productId && $0.slot == device.slot }) {
-            latestKnownDevices[idx] = device
+    private func remember(_ d: MouseBatteryDevice) {
+        if let idx = latestKnownDevices.firstIndex(where: { $0.productId == d.productId && $0.slot == d.slot }) {
+            if latestKnownDevices[idx].updatedAt <= d.updatedAt { latestKnownDevices[idx] = d }
         } else {
-            latestKnownDevices.append(device)
+            latestKnownDevices.append(d)
         }
-        // Keep same-named wired/wireless entries synchronized so switching cable <-> receiver
-        // never flashes a stale pre-charge percentage if the mouse hasn't woken up yet.
-        for i in latestKnownDevices.indices {
-            guard latestKnownDevices[i].name.caseInsensitiveCompare(device.name) == .orderedSame,
-                  !(latestKnownDevices[i].productId == device.productId && latestKnownDevices[i].slot == device.slot) else {
-                continue
-            }
-            if device.updatedAt >= latestKnownDevices[i].updatedAt {
-                latestKnownDevices[i].percentage = device.percentage
-                latestKnownDevices[i].updatedAt = device.updatedAt
-            }
-        }
+        BatteryChannel.synchronizeCache(&latestKnownDevices, from: d)
     }
 
-    /// Fast path: if `(managed, slot)` already has cached `(name, deviceKind, featureId, featureIndex)`,
-    /// sends ONLY **1 single 20-byte packet** (~6-10ms). Falls back to full discovery if cache missing or stale.
+    private func publish(label: String, reload: Bool, elapsed: Int = 0) {
+        guard !isStopped else { return }
+        let channels = managedDevices.values.flatMap { $0.channels.values }
+        let devices = BatteryChannel.visibleDevices(channels)
+        for channel in channels {
+            if let d = channel.device { remember(d) }
+        }
+        let snapshot = BatterySnapshot(devices: devices, receiverConnected: managedDevices.values.contains { $0.isReceiver })
+        emitEvent(.snapshotUpdated(snapshot: snapshot, syncLabel: label, forceWidgetReload: reload, elapsedMs: elapsed))
+        if let timer = pollTimer { CFRunLoopTimerInvalidate(timer); pollTimer = nil }
+        guard let rl = workerRunLoop, let deadline = channels.compactMap(\.nextPoll).min() else { return }
+        let timer = CFRunLoopTimerCreateWithHandler(kCFAllocatorDefault, deadline.timeIntervalSinceReferenceDate,
+                                                   0, 0, 0) { [weak self] _ in
+            self?.refreshOnWorker(reason: "heartbeat", fullDiscovery: false, forceWidgetReload: false)
+        }
+        pollTimer = timer
+        CFRunLoopAddTimer(rl, timer, .defaultMode)
+    }
+
     private func querySlot(
         on managed: ManagedHIDDevice,
         slot: UInt8,
         isWired: Bool,
         forceRediscover: Bool
-    ) -> MouseBatteryDevice? {
-        if !forceRediscover, let cached = managed.slotCache[slot] {
-            if let (pct, charging) = readBatteryOnly(
-                on: managed,
-                slot: slot,
-                featureId: cached.featureId,
-                featureIndex: cached.featureIndex,
-                supportsSoC: cached.supportsSoC
-            ) {
-                return MouseBatteryDevice(
-                    id: "\(managed.productId)-\(slot)-\(cached.name)",
-                    name: cached.name,
-                    deviceKind: cached.deviceKind,
-                    percentage: pct,
-                    chargingState: charging,
-                    isWired: isWired,
-                    isSleeping: false,
-                    productId: managed.productId,
-                    slot: slot,
-                    updatedAt: Date()
-                )
-            }
-            // Device likely sleeping or feature table changed — don't spam rediscovery if offline
-            return nil
+    ) -> (MouseBatteryDevice, BatteryReading)? {
+        func sample(_ cached: CachedSlotMetadata, _ reading: BatteryReading) -> (MouseBatteryDevice, BatteryReading) {
+            let device = MouseBatteryDevice(
+                id: "\(managed.productId)-\(slot)-\(cached.name)", name: cached.name,
+                deviceKind: cached.deviceKind, percentage: reading.percentage, chargingState: reading.state,
+                isWired: isWired, isSleeping: false, productId: managed.productId, slot: slot)
+            return (device, reading)
         }
-
-        // Full discovery handshake (performed once per device connection)
-        let featureCandidates: [UInt16] = [
-            Self.featureUnifiedBattery,
-            Self.featureBatteryStatus,
-            Self.featureBatteryVoltage
-        ]
-
-        for featureId in featureCandidates {
-            guard let featIdx = getFeatureIndex(on: managed, devIdx: slot, featureId: featureId) else {
-                continue
-            }
-            let supportsSoC: Bool
-            if featureId == Self.featureUnifiedBattery {
-                supportsSoC = queryUnifiedBatterySupportsSoC(on: managed, slot: slot, featureIndex: featIdx)
-            } else {
-                supportsSoC = true
-            }
-            guard let (pct, charging) = readBatteryOnly(
-                on: managed,
-                slot: slot,
-                featureId: featureId,
-                featureIndex: featIdx,
-                supportsSoC: supportsSoC
-            ) else {
-                continue
-            }
+        if !forceRediscover, let cached = managed.slotCache[slot] {
+            guard let reading = readBatteryOnly(on: managed, slot: slot, featureId: cached.featureId,
+                featureIndex: cached.featureIndex, supportsSoC: cached.supportsSoC, version: cached.version) else { return nil }
+            return sample(cached, reading)
+        }
+        for featureId in [Self.featureUnifiedBattery, Self.featureBatteryStatus, Self.featureBatteryVoltage] {
+            guard let feature = getFeature(on: managed, devIdx: slot, featureId: featureId) else { continue }
+            let supportsSoC = featureId != Self.featureUnifiedBattery ||
+                queryUnifiedBatterySupportsSoC(on: managed, slot: slot, featureIndex: feature.index)
+            guard let reading = readBatteryOnly(on: managed, slot: slot, featureId: featureId,
+                featureIndex: feature.index, supportsSoC: supportsSoC, version: feature.version) else { continue }
             let (name, kind) = getDeviceNameAndKind(on: managed, devIdx: slot)
-            let wirelessStatusIdx = isWired ? nil : getFeatureIndex(on: managed, devIdx: slot, featureId: Self.featureWirelessDeviceStatus)
-            let finalName = name ?? "Logitech 设备"
-            managed.slotCache[slot] = CachedSlotMetadata(
-                name: finalName,
-                deviceKind: kind,
-                featureId: featureId,
-                featureIndex: featIdx,
-                wirelessStatusFeatureIndex: wirelessStatusIdx,
-                isWired: isWired,
-                supportsSoC: supportsSoC
-            )
-            return MouseBatteryDevice(
-                id: "\(managed.productId)-\(slot)-\(finalName)",
-                name: finalName,
-                deviceKind: kind,
-                percentage: pct,
-                chargingState: charging,
-                isWired: isWired,
-                isSleeping: false,
-                productId: managed.productId,
-                slot: slot,
-                updatedAt: Date()
-            )
+            let wireless = isWired ? nil : getFeature(on: managed, devIdx: slot, featureId: Self.featureWirelessDeviceStatus)?.index
+            let cached = CachedSlotMetadata(name: name ?? managed.slotCache[slot]?.name ?? "Logitech 设备",
+                deviceKind: kind, featureId: featureId, featureIndex: feature.index,
+                wirelessStatusFeatureIndex: wireless, version: feature.version, supportsSoC: supportsSoC)
+            managed.slotCache[slot] = cached
+            return sample(cached, reading)
         }
         return nil
     }
@@ -630,14 +544,14 @@ public final class HIDPPController {
         slot: UInt8,
         featureId: UInt16,
         featureIndex: UInt8,
-        supportsSoC: Bool
-    ) -> (Int, ChargingState)? {
+        supportsSoC: Bool, version: UInt8
+    ) -> BatteryReading? {
         let fn: UInt8 = (featureId == Self.featureUnifiedBattery) ? 0x01 : 0x00
         guard let resp = requestLong(on: managed, devIdx: slot, featureIdx: featureIndex, function: fn),
               resp.count >= 7, resp[2] != 0xFF, resp[2] != 0x8F else {
             return nil
         }
-        return Self.decodeBatteryBroadcast(featureId: featureId, bytes: resp, supportsSoC: supportsSoC)
+        return Self.decodeBatteryBroadcast(featureId: featureId, bytes: resp, supportsSoC: supportsSoC, version: version)
     }
 
     // MARK: - Low-Level HID++ 1.0 / 2.0 Wire Protocol
@@ -776,18 +690,18 @@ public final class HIDPPController {
         return activeRequest?.response
     }
 
-    private func getFeatureIndex(on managed: ManagedHIDDevice, devIdx: UInt8, featureId: UInt16) -> UInt8? {
+    private func getFeature(on managed: ManagedHIDDevice, devIdx: UInt8, featureId: UInt16) -> (index: UInt8, version: UInt8)? {
         let hi = UInt8((featureId >> 8) & 0xFF)
         let lo = UInt8(featureId & 0xFF)
         guard let resp = requestLong(on: managed, devIdx: devIdx, featureIdx: 0x00, function: 0x00, params: [hi, lo]),
               resp.count >= 5, resp[2] != 0xFF, resp[2] != 0x8F, resp[4] != 0x00 else {
             return nil
         }
-        return resp[4]
+        return (resp[4], resp.count >= 7 ? resp[6] : 0)
     }
 
     private func getDeviceNameAndKind(on managed: ManagedHIDDevice, devIdx: UInt8) -> (String?, DeviceKind) {
-        guard let feat = getFeatureIndex(on: managed, devIdx: devIdx, featureId: Self.featureDeviceNameType) else {
+        guard let feat = getFeature(on: managed, devIdx: devIdx, featureId: Self.featureDeviceNameType)?.index else {
             return (nil, .mouse)
         }
 
@@ -832,10 +746,10 @@ public final class HIDPPController {
     static func parseUnifiedChargingStatus(_ code: UInt8) -> ChargingState {
         switch code {
         case 0: return .discharging
-        case 1: return .recharging
+        case 1, 5: return .recharging  // G HUB 2026.8 unified battery charging mask 0x26
         case 2: return .slowRecharge
         case 3: return .full
-        case 4, 5, 6, 7: return .error
+        case 4: return .error
         default: return .unknown
         }
     }
@@ -843,7 +757,8 @@ public final class HIDPPController {
     static func parseLegacyChargingStatus(_ code: UInt8) -> ChargingState {
         switch code {
         case 0: return .discharging
-        case 1, 2: return .recharging
+        case 1: return .recharging
+        case 2: return .almostFull
         case 3: return .full
         case 4: return .slowRecharge
         case 5, 6: return .error
@@ -877,38 +792,56 @@ public final class HIDPPController {
         return nil
     }
 
-    static func decodeBatteryBroadcast(featureId: UInt16, bytes: [UInt8], supportsSoC: Bool = true) -> (Int, ChargingState)? {
+    static func decodeBatteryBroadcast(featureId: UInt16, bytes: [UInt8], supportsSoC: Bool = true, version: UInt8 = 0) -> BatteryReading? {
         guard bytes.count >= 7 else { return nil }
         switch featureId {
         case featureUnifiedBattery:
             let rawSoc = Int(bytes[4])
             let levelMask = bytes[5]
             let soc: Int
+            var source = BatteryDetails.Source.percentage
             if supportsSoC && rawSoc > 0 && rawSoc <= 100 {
                 soc = rawSoc
             } else if !supportsSoC, let approx = approximateUnifiedLevel(levelMask) {
+                source = .level
                 soc = approx
             } else if rawSoc == 0, (levelMask & 0x0E) != 0, let approx = approximateUnifiedLevel(levelMask) {
                 // Non-critical level with 0 SoC indicates coarse-level-only reporting
+                source = .level
                 soc = approx
-            } else if rawSoc <= 100 {
+            } else if supportsSoC && rawSoc <= 100 {
                 soc = rawSoc
             } else {
                 return nil
             }
-            return (soc, parseUnifiedChargingStatus(bytes[6]))
+            let code = bytes[6] & 0x07
+            let details = BatteryDetails(source: source, featureVersion: version, statusCode: code,
+                externalPower: bytes.count > 7 ? bytes[7] & 0x07 : nil,
+                fastCharging: version >= 4 && bytes.count > 8 ? bytes[8] & 1 : nil,
+                removableBattery: version >= 5 && bytes.count > 9 ? bytes[9] & 1 : nil)
+            return BatteryReading(percentage: soc, state: parseUnifiedChargingStatus(code), details: details)
         case featureBatteryStatus:
             let soc = Int(bytes[4])
             guard soc <= 100 else { return nil }
-            return (soc, parseLegacyChargingStatus(bytes[6]))
+            return BatteryReading(percentage: soc, state: parseLegacyChargingStatus(bytes[6]),
+                details: BatteryDetails(source: .percentage, featureVersion: version, statusCode: bytes[6]))
         case featureBatteryVoltage:
             let mv = (Int(bytes[4]) << 8) | Int(bytes[5])
             guard mv >= 2500 && mv <= 5000 else { return nil }
             let flags = bytes[6]
-            let isCharging = (flags & 0x80) != 0
-            let isFull = (flags & 0xC0) == 0xC0
-            let charging: ChargingState = isFull ? .full : (isCharging ? .recharging : .discharging)
-            return (voltageToPercentage(millivolts: mv), charging)
+            let state: ChargingState
+            if flags & 0x80 == 0 { state = .discharging }
+            else {
+                switch flags & 0x07 {
+                case 0: state = flags & 0x10 != 0 ? .slowRecharge : .recharging
+                case 1: state = .full
+                case 2: state = .error
+                default: state = .unknown
+                }
+            }
+            return BatteryReading(percentage: state == .full ? 100 : voltageToPercentage(millivolts: mv),
+                state: state, details: BatteryDetails(source: .voltage, featureVersion: version,
+                    statusCode: flags, fastCharging: (flags >> 3) & 1, millivolts: mv))
         default:
             return nil
         }
